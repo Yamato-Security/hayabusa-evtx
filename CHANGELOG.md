@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## [0.10.1 - 2026-12-02]
 
 - Preserve Windows’ braced representation of binary GUIDs in JSON and XML, including each element of a GUID array. This restores exact matches for Security 4719 audit subcategory GUIDs. [Hayabusa #1972](https://github.com/Yamato-Security/hayabusa/issues/1972)
+- Update `byteorder` to 1.5.1 and refresh the locked build and test dependencies.
 
 ## [0.10.0 - 2026-11-26] - Thanksgiving Release
 

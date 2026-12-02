@@ -409,6 +409,15 @@ fn to_delimited_list<N: ToString>(ns: impl AsRef<Vec<N>>) -> String {
         .join(",")
 }
 
+// Windows renders BinXML GUID values with braces. Guid's Display implementation omits them.
+fn format_guid(guid: &Guid) -> String {
+    format!("{{{guid}}}")
+}
+
+fn format_guids(guids: &[Guid]) -> Vec<String> {
+    guids.iter().map(format_guid).collect()
+}
+
 impl<'c> From<BinXmlValue<'c>> for serde_json::Value {
     fn from(value: BinXmlValue<'c>) -> Self {
         match value {
@@ -434,7 +443,7 @@ impl<'c> From<BinXmlValue<'c>> for serde_json::Value {
                 });
                 json!(repr)
             }
-            BinXmlValue::GuidType(guid) => json!(guid.to_string()),
+            BinXmlValue::GuidType(guid) => Value::String(format_guid(&guid)),
             //            BinXmlValue::SizeTType(sz) => json!(sz.to_string()),
             BinXmlValue::FileTimeType(tm) => json!(tm.format(DATETIME_FORMAT).to_string()),
             BinXmlValue::SysTimeType(tm) => json!(tm.format(DATETIME_FORMAT).to_string()),
@@ -453,9 +462,7 @@ impl<'c> From<BinXmlValue<'c>> for serde_json::Value {
             BinXmlValue::Real32ArrayType(numbers) => json!(numbers),
             BinXmlValue::Real64ArrayType(numbers) => json!(numbers),
             BinXmlValue::BoolArrayType(bools) => json!(bools),
-            BinXmlValue::GuidArrayType(guids) => {
-                json!(guids.iter().map(Guid::to_string).collect::<Vec<String>>())
-            }
+            BinXmlValue::GuidArrayType(guids) => Value::from(format_guids(&guids)),
             BinXmlValue::FileTimeArrayType(filetimes) => json!(filetimes),
             BinXmlValue::SysTimeArrayType(systimes) => json!(systimes),
             BinXmlValue::SidArrayType(sids) => {
@@ -500,7 +507,7 @@ impl<'c> From<&'c BinXmlValue<'c>> for serde_json::Value {
                 });
                 json!(repr)
             }
-            BinXmlValue::GuidType(guid) => json!(guid.to_string()),
+            BinXmlValue::GuidType(guid) => Value::String(format_guid(guid)),
             //            BinXmlValue::SizeTType(sz) => json!(sz.to_string()),
             BinXmlValue::FileTimeType(tm) => json!(tm.format(DATETIME_FORMAT).to_string()),
             BinXmlValue::SysTimeType(tm) => json!(tm.format(DATETIME_FORMAT).to_string()),
@@ -519,9 +526,7 @@ impl<'c> From<&'c BinXmlValue<'c>> for serde_json::Value {
             BinXmlValue::Real32ArrayType(numbers) => json!(numbers),
             BinXmlValue::Real64ArrayType(numbers) => json!(numbers),
             BinXmlValue::BoolArrayType(bools) => json!(bools),
-            BinXmlValue::GuidArrayType(guids) => {
-                json!(guids.iter().map(Guid::to_string).collect::<Vec<String>>())
-            }
+            BinXmlValue::GuidArrayType(guids) => Value::from(format_guids(guids)),
             BinXmlValue::FileTimeArrayType(filetimes) => json!(filetimes),
             BinXmlValue::SysTimeArrayType(systimes) => json!(systimes),
             BinXmlValue::SidArrayType(sids) => {
@@ -568,7 +573,7 @@ impl BinXmlValue<'_> {
 
                 Cow::Owned(repr)
             }
-            BinXmlValue::GuidType(guid) => Cow::Owned(guid.to_string()),
+            BinXmlValue::GuidType(guid) => Cow::Owned(format_guid(guid)),
             BinXmlValue::SizeTType(sz) => Cow::Owned(sz.to_string()),
             BinXmlValue::FileTimeType(tm) => Cow::Owned(tm.format(DATETIME_FORMAT).to_string()),
             BinXmlValue::SysTimeType(tm) => Cow::Owned(tm.format(DATETIME_FORMAT).to_string()),
@@ -587,7 +592,7 @@ impl BinXmlValue<'_> {
             BinXmlValue::Real32ArrayType(numbers) => Cow::Owned(to_delimited_list(numbers)),
             BinXmlValue::Real64ArrayType(numbers) => Cow::Owned(to_delimited_list(numbers)),
             BinXmlValue::BoolArrayType(bools) => Cow::Owned(to_delimited_list(bools)),
-            BinXmlValue::GuidArrayType(guids) => Cow::Owned(to_delimited_list(guids)),
+            BinXmlValue::GuidArrayType(guids) => Cow::Owned(format_guids(guids).join(",")),
             BinXmlValue::FileTimeArrayType(filetimes) => Cow::Owned(to_delimited_list(filetimes)),
             BinXmlValue::SysTimeArrayType(systimes) => Cow::Owned(to_delimited_list(systimes)),
             BinXmlValue::SidArrayType(sids) => Cow::Owned(to_delimited_list(sids)),
@@ -601,6 +606,56 @@ impl BinXmlValue<'_> {
             }
             BinXmlValue::EvtXml => panic!("Unsupported conversion, call `expand_templates` first"),
             _ => unimplemented!("{:?}", self),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_guids_keep_braces_in_text_and_both_json_conversions() {
+        let subcategory = Guid::new(
+            0x0CCE9210,
+            0x69AE,
+            0x11D9,
+            [0xBE, 0xD3, 0x50, 0x50, 0x54, 0x50, 0x30, 0x30],
+        );
+        let nil = Guid::new(0, 0, 0, [0; 8]);
+        let braced = "{0CCE9210-69AE-11D9-BED3-505054503030}";
+        let braced_nil = "{00000000-0000-0000-0000-000000000000}";
+        let bare_text = "0CCE9210-69AE-11D9-BED3-505054503030";
+        for (value, text, json) in [
+            (
+                BinXmlValue::GuidType(subcategory.clone()),
+                braced.to_owned(),
+                json!(braced),
+            ),
+            (
+                BinXmlValue::GuidArrayType(vec![subcategory, nil]),
+                format!("{braced},{braced_nil}"),
+                json!([braced, braced_nil]),
+            ),
+            (
+                BinXmlValue::GuidArrayType(Vec::new()),
+                String::new(),
+                json!([]),
+            ),
+            (
+                BinXmlValue::StringType(bare_text.to_owned()),
+                bare_text.to_owned(),
+                json!(bare_text),
+            ),
+            (
+                BinXmlValue::StringType(braced.to_owned()),
+                braced.to_owned(),
+                json!(braced),
+            ),
+        ] {
+            assert_eq!(value.as_cow_str(), text);
+            assert_eq!(Value::from(&value), json);
+            assert_eq!(Value::from(value), json);
         }
     }
 }

@@ -24,7 +24,7 @@ fn test_empty_page() {
         r#"<?xml version="1.0" encoding="utf-8"?>
 <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
   <System>
-    <Provider Name="Microsoft-Windows-Kernel-WHEA" Guid="7B563579-53C8-44E7-8236-0F87B9FE6594">
+    <Provider Name="Microsoft-Windows-Kernel-WHEA" Guid="{7B563579-53C8-44E7-8236-0F87B9FE6594}">
     </Provider>
     <EventID>5</EventID>
     <Version>0</Version>

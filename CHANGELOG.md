@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Preserve Windows’ braced representation of binary GUIDs in JSON and XML, including each element of a GUID array. This restores exact matches for Security 4719 audit subcategory GUIDs. [Hayabusa #1972](https://github.com/Yamato-Security/hayabusa/issues/1972)
+
 ## [0.10.0 - 2026-11-26] - Thanksgiving Release
 
 - Bug fix: A chunk's record walk ended at the first record whose ID equals the header's `last_event_record_id`. Real Windows chunks can hold an earlier record with that same ID, so every record after it was dropped silently, and `parse_empty_chunks` could not bring them back. The walk now ends after the record at the header's last record offset (`last_event_record_data_offset`), as libevtx does. If the last offset is missing, the walk uses the free-space boundary. (#99)

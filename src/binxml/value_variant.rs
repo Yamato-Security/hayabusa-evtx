@@ -310,8 +310,14 @@ impl<'a> BinXmlValue<'a> {
             (BinXmlValueType::BinaryType, Some(sz)) => {
                 // Borrow the underlying data from the cursor, and return a ref to it.
                 let data = *cursor.get_ref();
-                let bytes =
-                    &data[cursor.position() as usize..(cursor.position() + u64::from(sz)) as usize];
+                let start = cursor.position() as usize;
+                let bytes = data.get(start..start + usize::from(sz)).ok_or_else(|| {
+                    WrappedIoError::io_error_with_message(
+                        std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
+                        "binary value_variant exceeds the input buffer",
+                        cursor,
+                    )
+                })?;
 
                 cursor.seek(SeekFrom::Current(i64::from(sz))).map_err(|e| {
                     WrappedIoError::io_error_with_message(

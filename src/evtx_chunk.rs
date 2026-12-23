@@ -15,13 +15,16 @@ use crate::string_cache::StringCache;
 use crate::template_cache::TemplateCache;
 use crate::{ParserSettings, checksum_ieee};
 
-use byteorder::{LittleEndian, ReadBytesExt};
+use byteorder::{ByteOrder, LittleEndian, ReadBytesExt};
 use std::sync::Arc;
 
 use memchr::memmem;
 use std::collections::VecDeque;
 
 const EVTX_CHUNK_HEADER_SIZE: usize = 512;
+const EVTX_RECORD_SIGNATURE: &[u8] = b"\x2a\x2a\x00\x00";
+/// The record header (24 bytes) and the copy of the size at the end of the record (4 bytes).
+const EVTX_RECORD_MIN_SIZE: usize = 24 + 4;
 
 bitflags! {
     #[derive(Debug)]
@@ -210,7 +213,7 @@ impl<'chunk> EvtxChunk<'chunk> {
             {
                 // We know that this page is empty, so lets see if we can recover records
                 let found_signatures: VecDeque<usize> =
-                    memmem::find_iter(self.data, &[0x2a, 0x2a, 0x00, 0x00]).collect();
+                    memmem::find_iter(self.data, EVTX_RECORD_SIGNATURE).collect();
 
                 // If signatures were found, add them to the offset array
                 if !found_signatures.is_empty() {
@@ -261,6 +264,47 @@ pub struct IterChunkRecords<'a> {
     recovery_type: RecordAllocation,
 }
 
+impl IterChunkRecords<'_> {
+    /// Move to the next intact record after a record with an invalid header, or end the walk
+    /// if the allocated part of the chunk has none.
+    ///
+    /// The size of the damaged record cannot be trusted, so this searches for the next record
+    /// signature. The same bytes can also occur in the data of a record: a match only counts
+    /// if the record fits before the free space and ends with a copy of its size.
+    fn skip_damaged_record(&mut self) {
+        if self.offset_array.is_some() {
+            // The next offset comes from the array.
+            return;
+        }
+
+        let data = self.chunk.data;
+        let header = self.chunk.header;
+        let end = data.len().min(header.free_space_offset as usize);
+        let is_record = |start: usize| {
+            let record = &data[start..end];
+            let Some(size_bytes) = record.get(4..8) else {
+                return false;
+            };
+            let size = LittleEndian::read_u32(size_bytes) as usize;
+            header.has_record_at(start as u64, data.len())
+                && size >= EVTX_RECORD_MIN_SIZE
+                && record.get(size - 4..size) == Some(size_bytes)
+        };
+
+        let search_start = self.offset_from_chunk_start as usize + 1;
+        let next_record = data.get(search_start..end).and_then(|rest| {
+            memmem::find_iter(rest, EVTX_RECORD_SIGNATURE)
+                .map(|position| search_start + position)
+                .find(|start| is_record(*start))
+        });
+
+        match next_record {
+            Some(start) => self.offset_from_chunk_start = start as u64,
+            None => self.exhausted = true,
+        }
+    }
+}
+
 impl<'a> Iterator for IterChunkRecords<'a> {
     type Item = std::result::Result<EvtxRecord<'a>, EvtxError>;
 
@@ -288,9 +332,7 @@ impl<'a> Iterator for IterChunkRecords<'a> {
         let record_header = match EvtxRecordHeader::from_reader(&mut cursor) {
             Ok(record_header) => record_header,
             Err(err) => {
-                // We currently do not try to recover after an invalid record.
-                self.exhausted = true;
-
+                self.skip_damaged_record();
                 return Some(Err(EvtxError::DeserializationError(err)));
             }
         };
@@ -301,9 +343,7 @@ impl<'a> Iterator for IterChunkRecords<'a> {
         let binxml_data_size = match record_header.record_data_size() {
             Ok(size) => size,
             Err(err) => {
-                //The evtx record is corrupted, skip the rest of the chunk
-                //It could be interesting to carve the rest of the chunk to find the next EVTX record header magic `2a2a0000`
-                self.exhausted = true;
+                self.skip_damaged_record();
                 return Some(Err(err));
             }
         };

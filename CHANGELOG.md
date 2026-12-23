@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+- Bug fix: A record with an invalid header (bad signature, or a size that is too small) ended the walk of its chunk, so every intact record after it was dropped. The damaged record is still returned as an error, and the walk now goes on at the next record signature whose size fits before the free space and matches the copy of the size at the end of the record. (#100)
+- Bug fix: Reading an element without its `dependency_identifier` could move back before the element, which panicked in debug builds. A binary value that ends after the chunk is now an error instead of a panic, and a damaged template that contains itself is an error instead of a stack overflow. (#100)
+
 ## [0.10.1 - 2026-12-02]
 
 - Preserve Windows’ braced representation of binary GUIDs in JSON and XML, including each element of a GUID array. This restores exact matches for Security 4719 audit subcategory GUIDs. [Hayabusa #1972](https://github.com/Yamato-Security/hayabusa/issues/1972)

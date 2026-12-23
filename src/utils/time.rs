@@ -34,7 +34,7 @@ pub fn read_systemtime<R: ReadSeek>(r: &mut R) -> DeserializationResult<DateTime
     Ok(Utc.from_utc_datetime(
         &NaiveDate::from_ymd_opt(year, month, day)
             .ok_or(DeserializationError::InvalidDateTimeError)?
-            .and_hms_nano_opt(hour, minute, second, milliseconds * 1_000_000) // Convert milliseconds to nanoseconds
+            .and_hms_nano_opt(hour, minute, second, milliseconds.saturating_mul(1_000_000)) // Convert milliseconds to nanoseconds
             .ok_or(DeserializationError::InvalidDateTimeError)?,
     ))
 }
@@ -46,6 +46,13 @@ mod tests {
     use chrono::{Datelike, NaiveDate, TimeZone, Utc};
 
     use super::read_systemtime;
+
+    #[test]
+    fn test_date_with_too_many_milliseconds_is_an_error() {
+        let data = [227u8, 7, 3, 0, 5, 0, 8, 0, 23, 0, 22, 0, 5, 0, 0xff, 0xff];
+
+        assert!(read_systemtime(&mut Cursor::new(data)).is_err());
+    }
 
     #[test]
     fn test_date_regular() {

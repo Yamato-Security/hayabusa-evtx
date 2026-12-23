@@ -241,6 +241,8 @@ pub fn create_record_model<'a>(
 }
 
 const BINXML_NAME_LINK_SIZE: u32 = 6;
+/// Records nest only a few templates. A damaged template can contain itself, which never ends.
+const MAX_TEMPLATE_DEPTH: usize = 32;
 
 fn expand_string_ref<'a>(
     string_ref: &BinXmlNameRef,
@@ -253,7 +255,7 @@ fn expand_string_ref<'a>(
             let cursor_ref = cursor.borrow_mut();
             try_seek!(
                 cursor_ref,
-                string_ref.offset + BINXML_NAME_LINK_SIZE,
+                string_ref.offset.wrapping_add(BINXML_NAME_LINK_SIZE),
                 "Cache missed string"
             )?;
 
@@ -268,6 +270,7 @@ fn expand_token_substitution<'a>(
     substitution_descriptor: &TemplateSubstitutionDescriptor,
     chunk: &'a EvtxChunk<'a>,
     stack: &mut Vec<Cow<'a, BinXMLDeserializedTokens<'a>>>,
+    depth: usize,
 ) -> Result<()> {
     if substitution_descriptor.ignore {
         return Ok(());
@@ -282,12 +285,13 @@ fn expand_token_substitution<'a>(
             value,
             BinXMLDeserializedTokens::Value(BinXmlValue::NullType),
         );
-        _expand_templates(Cow::Owned(value), chunk, stack)?;
+        _expand_templates(Cow::Owned(value), chunk, stack, depth)?;
     } else {
         _expand_templates(
             Cow::Owned(BinXMLDeserializedTokens::Value(BinXmlValue::NullType)),
             chunk,
             stack,
+            depth,
         )?;
     }
 
@@ -298,7 +302,14 @@ fn expand_template<'a>(
     mut template: BinXmlTemplateRef<'a>,
     chunk: &'a EvtxChunk<'a>,
     stack: &mut Vec<Cow<'a, BinXMLDeserializedTokens<'a>>>,
+    depth: usize,
 ) -> Result<()> {
+    if depth > MAX_TEMPLATE_DEPTH {
+        return Err(EvtxError::FailedToCreateRecordModel(
+            "Too many nested templates",
+        ));
+    }
+
     if let Some(template_def) = chunk
         .template_table
         .get_template(template.template_def_offset)
@@ -306,9 +317,15 @@ fn expand_template<'a>(
         // We expect to find all the templates in the template cache.
         for token in template_def.tokens.iter() {
             if let BinXMLDeserializedTokens::Substitution(substitution_descriptor) = token {
-                expand_token_substitution(&mut template, substitution_descriptor, chunk, stack)?;
+                expand_token_substitution(
+                    &mut template,
+                    substitution_descriptor,
+                    chunk,
+                    stack,
+                    depth,
+                )?;
             } else {
-                _expand_templates(Cow::Borrowed(token), chunk, stack)?;
+                _expand_templates(Cow::Borrowed(token), chunk, stack, depth)?;
             }
         }
     } else {
@@ -327,9 +344,15 @@ fn expand_template<'a>(
 
         for token in template_def.tokens {
             if let BinXMLDeserializedTokens::Substitution(ref substitution_descriptor) = token {
-                expand_token_substitution(&mut template, substitution_descriptor, chunk, stack)?;
+                expand_token_substitution(
+                    &mut template,
+                    substitution_descriptor,
+                    chunk,
+                    stack,
+                    depth,
+                )?;
             } else {
-                _expand_templates(Cow::Owned(token), chunk, stack)?;
+                _expand_templates(Cow::Owned(token), chunk, stack, depth)?;
             }
         }
     };
@@ -341,30 +364,31 @@ fn _expand_templates<'a>(
     token: Cow<'a, BinXMLDeserializedTokens<'a>>,
     chunk: &'a EvtxChunk<'a>,
     stack: &mut Vec<Cow<'a, BinXMLDeserializedTokens<'a>>>,
+    depth: usize,
 ) -> Result<()> {
     match token {
         // Owned values can be consumed when flatting, and passed on as owned.
         Cow::Owned(BinXMLDeserializedTokens::Value(BinXmlValue::BinXmlType(tokens))) => {
             for token in tokens.into_iter() {
-                _expand_templates(Cow::Owned(token), chunk, stack)?;
+                _expand_templates(Cow::Owned(token), chunk, stack, depth)?;
             }
         }
 
         Cow::Borrowed(BinXMLDeserializedTokens::Value(BinXmlValue::BinXmlType(tokens))) => {
             for token in tokens.iter() {
-                _expand_templates(Cow::Borrowed(token), chunk, stack)?;
+                _expand_templates(Cow::Borrowed(token), chunk, stack, depth)?;
             }
         }
         // Actual template handling.
         Cow::Owned(BinXMLDeserializedTokens::TemplateInstance(template)) => {
-            expand_template(template, chunk, stack)?;
+            expand_template(template, chunk, stack, depth + 1)?;
         }
         Cow::Borrowed(BinXMLDeserializedTokens::TemplateInstance(template)) => {
             // This can happen if a template has a token which is:
             // 1. Another template.
             // 2. Is not a substitution (because they are `Owned` values).
             // We never actually see this in practice, so we don't mind paying for `clone` here.
-            expand_template(template.clone(), chunk, stack)?;
+            expand_template(template.clone(), chunk, stack, depth + 1)?;
         }
 
         _ => stack.push(token),
@@ -381,7 +405,7 @@ pub fn expand_templates<'a>(
     let mut stack = Vec::with_capacity(token_tree.len());
 
     for token in token_tree {
-        _expand_templates(Cow::Owned(token), chunk, &mut stack)?
+        _expand_templates(Cow::Owned(token), chunk, &mut stack, 0)?
     }
 
     Ok(stack)

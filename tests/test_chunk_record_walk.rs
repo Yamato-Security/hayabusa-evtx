@@ -130,3 +130,108 @@ fn invalid_free_space_offset_fails_checksum_validation() {
         assert!(!chunk.validate_data_checksum());
     }
 }
+
+/// Apply `damage` to the first chunk of the sample, with the offsets of its 91 records.
+fn sample_with_damaged_chunk(damage: impl FnOnce(&mut [u8], &[usize])) -> Vec<u8> {
+    let mut data = sample();
+    let chunk = &mut data[CHUNK_START..CHUNK_START + CHUNK_SIZE];
+    let offsets = record_offsets(chunk);
+    assert_eq!(offsets.len(), 91);
+    damage(chunk, &offsets);
+    fix_records_checksum(chunk);
+    fix_header_checksum(chunk);
+    data
+}
+
+#[test]
+fn records_after_a_damaged_signature_are_returned() {
+    for index in [0, 2, 89] {
+        let data = sample_with_damaged_chunk(|chunk, offsets| {
+            chunk[offsets[index]..offsets[index] + 2].copy_from_slice(b"XX");
+        });
+        assert_eq!(count_records(data), (2260, 1), "record {index}");
+    }
+}
+
+#[test]
+fn records_after_a_record_size_that_is_too_small_are_returned() {
+    for size in [0_u32, 27] {
+        let data = sample_with_damaged_chunk(|chunk, offsets| {
+            chunk[offsets[2] + 4..offsets[2] + 8].copy_from_slice(&size.to_le_bytes());
+        });
+        assert_eq!(count_records(data), (2260, 1), "size {size}");
+    }
+}
+
+#[test]
+fn adjacent_damaged_records_are_skipped_with_one_error() {
+    let data = sample_with_damaged_chunk(|chunk, offsets| {
+        for index in [2, 3, 50] {
+            chunk[offsets[index]..offsets[index] + 2].copy_from_slice(b"XX");
+        }
+    });
+    // The search after the third record cannot see the damaged fourth one.
+    assert_eq!(count_records(data), (2258, 2));
+}
+
+#[test]
+fn a_signature_in_the_data_of_a_damaged_record_is_not_a_record() {
+    // Sizes after the signature: too small (with 8 the size field is its own copy), past the end
+    // of the chunk, the largest value, and one that fits but has no copy at its end.
+    for size in [0_u32, 8, 27, CHUNK_SIZE as u32, u32::MAX, 40] {
+        let data = sample_with_damaged_chunk(|chunk, offsets| {
+            chunk[offsets[2]..offsets[2] + 2].copy_from_slice(b"XX");
+            let inside = offsets[2] + 64;
+            assert!(inside + 40 < offsets[3]);
+            chunk[inside..inside + 4].copy_from_slice(b"**\0\0");
+            chunk[inside + 4..inside + 8].copy_from_slice(&size.to_le_bytes());
+            chunk[inside + 36..inside + 40].copy_from_slice(&[0xff; 4]);
+        });
+        assert_eq!(count_records(data), (2260, 1), "size {size}");
+    }
+}
+
+#[test]
+fn a_binary_value_past_the_end_of_the_chunk_is_an_error() {
+    let data = sample_with_damaged_chunk(|chunk, offsets| {
+        chunk[offsets[2]..offsets[2] + 2].copy_from_slice(b"XX");
+        // The first value of a later record: 65535 bytes of binary data.
+        chunk[offsets[50] + 42..offsets[50] + 46].copy_from_slice(&[0xff, 0xff, 0x0e, 0x00]);
+    });
+    assert_eq!(count_records(data), (2259, 2));
+}
+
+#[test]
+fn a_damaged_last_record_ends_the_chunk() {
+    // The slack after the free space offset holds a complete record, which is not allocated.
+    let data = sample_with_damaged_chunk(|chunk, offsets| {
+        let last = offsets[90];
+        let previous = chunk[offsets[89]..last].to_vec();
+        chunk[last..last + 2].copy_from_slice(b"XX");
+        chunk[last + 2..last + 2 + previous.len()].copy_from_slice(&previous);
+        chunk[48..52].copy_from_slice(&((last + 2) as u32).to_le_bytes());
+    });
+    assert_eq!(count_records(data), (2260, 1));
+}
+
+#[test]
+fn a_template_that_contains_itself_is_an_error() {
+    let data = sample_with_damaged_chunk(|chunk, offsets| {
+        // The first record defines its template in place: a fragment header and a template
+        // instance with the offset of the definition, which starts with a 24 byte header.
+        let instance = offsets[0] + 24 + 4;
+        let definition = read_u32(chunk, instance + 6);
+        assert_eq!(chunk[instance], 0x0c);
+        assert_eq!(definition as usize, instance + 10);
+
+        // Replace the root element of the template with an instance of the same template
+        // that has no substitutions, and an end of stream token.
+        let root = definition as usize + 24 + 4;
+        chunk.copy_within(instance..instance + 10, root);
+        chunk[root + 10..root + 15].fill(0);
+    });
+    let (ok, errors) = count_records(data);
+
+    assert!(errors > 0);
+    assert_eq!(ok + errors, 2261);
+}

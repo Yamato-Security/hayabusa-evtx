@@ -228,7 +228,8 @@ impl<'a> IterTokens<'a> {
             }
             Err(e) => Some(Err(e)),
         };
-        let total_read = cursor.position() - offset_from_chunk_start;
+        // A failed read can leave the cursor before the token, the error ends the iteration then.
+        let total_read = cursor.position().saturating_sub(offset_from_chunk_start);
         self.data_read_so_far += total_read as u32;
 
         mem::swap(&mut self.cursor, &mut cursor);
@@ -250,6 +251,16 @@ mod tests {
     use crate::evtx_chunk::EvtxChunkData;
     use crate::{ParserSettings, ensure_env_logger_initialized};
     use std::sync::Arc;
+
+    #[test]
+    fn test_reading_a_token_past_the_end_of_the_data_is_an_error() {
+        let data = [0; 16];
+        let codec = ParserSettings::default().get_ansi_codec();
+        let deserializer = super::BinXmlDeserializer::init(&data, 1000, None, false, codec);
+        let mut tokens = deserializer.iter_tokens(Some(8)).unwrap();
+
+        assert!(tokens.next().unwrap().is_err());
+    }
 
     #[test]
     fn test_reads_a_single_record() {

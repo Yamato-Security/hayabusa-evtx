@@ -277,7 +277,7 @@ impl<'a> BinXmlValue<'a> {
                 });
             }
             (BinXmlValueType::FileTimeType, _) => {
-                BinXmlValue::FileTimeType(try_read!(cursor, filetime)?)
+                BinXmlValue::FileTimeType(crate::utils::read_filetime(cursor)?)
             }
             (BinXmlValueType::SysTimeType, _) => {
                 BinXmlValue::SysTimeType(try_read!(cursor, systime)?)

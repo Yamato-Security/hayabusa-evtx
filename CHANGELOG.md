@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Keep 100 ns precision in record header timestamps and expose the original binary `SystemTime` alongside JSON data through `EvtxRecord::into_json_value_with_event_time()`. Serialized event fields keep their existing format.
+
 ## [0.10.1 - 2026-12-02]
 
 - Preserve Windows’ braced representation of binary GUIDs in JSON and XML, including each element of a GUID array. This restores exact matches for Security 4719 audit subcategory GUIDs. [Hayabusa #1972](https://github.com/Yamato-Security/hayabusa/issues/1972)

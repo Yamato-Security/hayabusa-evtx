@@ -24,6 +24,9 @@ pub fn read_systemtime<R: ReadSeek>(r: &mut R) -> DeserializationResult<DateTime
     let minute = u32::from(try_read!(r, u16)?);
     let second = u32::from(try_read!(r, u16)?);
     let milliseconds = u32::from(try_read!(r, u16)?);
+    if milliseconds > 999 {
+        return Err(DeserializationError::InvalidDateTimeError);
+    }
 
     // The entire value is unset. By convention, use the "1601-01-01T00:00:00.0000000Z" timestamp.
     if year == 0
@@ -45,7 +48,7 @@ pub fn read_systemtime<R: ReadSeek>(r: &mut R) -> DeserializationResult<DateTime
     Ok(Utc.from_utc_datetime(
         &NaiveDate::from_ymd_opt(year, month, day)
             .ok_or(DeserializationError::InvalidDateTimeError)?
-            .and_hms_nano_opt(hour, minute, second, milliseconds.saturating_mul(1_000_000)) // Convert milliseconds to nanoseconds
+            .and_hms_milli_opt(hour, minute, second, milliseconds)
             .ok_or(DeserializationError::InvalidDateTimeError)?,
     ))
 }
@@ -80,9 +83,16 @@ mod tests {
 
     #[test]
     fn test_date_with_too_many_milliseconds_is_an_error() {
-        let data = [227u8, 7, 3, 0, 5, 0, 8, 0, 23, 0, 22, 0, 5, 0, 0xff, 0xff];
-
-        assert!(read_systemtime(&mut Cursor::new(data)).is_err());
+        // chrono allows an extra second at :59, but SYSTEMTIME stores 0..=999.
+        let mut data = [227u8, 7, 3, 0, 5, 0, 8, 0, 23, 0, 22, 0, 59, 0, 0, 0];
+        for ms in [999_u16, 1000, 1999, u16::MAX] {
+            data[14..16].copy_from_slice(&ms.to_le_bytes());
+            assert_eq!(
+                read_systemtime(&mut Cursor::new(data)).is_ok(),
+                ms == 999,
+                "{ms}"
+            );
+        }
     }
 
     #[test]

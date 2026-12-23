@@ -310,14 +310,17 @@ impl<'a> BinXmlValue<'a> {
             (BinXmlValueType::BinaryType, Some(sz)) => {
                 // Borrow the underlying data from the cursor, and return a ref to it.
                 let data = *cursor.get_ref();
-                let start = cursor.position() as usize;
-                let bytes = data.get(start..start + usize::from(sz)).ok_or_else(|| {
-                    WrappedIoError::io_error_with_message(
-                        std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
-                        "binary value_variant exceeds the input buffer",
-                        cursor,
-                    )
-                })?;
+                let bytes = usize::try_from(cursor.position())
+                    .ok()
+                    .and_then(|start| data.get(start..))
+                    .and_then(|rest| rest.get(..usize::from(sz)))
+                    .ok_or_else(|| {
+                        WrappedIoError::io_error_with_message(
+                            std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
+                            "binary value_variant exceeds the input buffer",
+                            cursor,
+                        )
+                    })?;
 
                 cursor.seek(SeekFrom::Current(i64::from(sz))).map_err(|e| {
                     WrappedIoError::io_error_with_message(
@@ -619,6 +622,22 @@ impl BinXmlValue<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_binary_value_at_an_invalid_offset_returns_an_error() {
+        let mut cursor = Cursor::new(&[0_u8; 8][..]);
+        cursor.set_position(u64::MAX);
+        assert!(
+            BinXmlValue::deserialize_value_type(
+                &BinXmlValueType::BinaryType,
+                &mut cursor,
+                None,
+                Some(4),
+                encoding_rs::WINDOWS_1252,
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn binary_guids_keep_braces_in_text_and_both_json_conversions() {

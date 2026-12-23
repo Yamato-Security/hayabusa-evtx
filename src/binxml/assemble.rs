@@ -253,11 +253,10 @@ fn expand_string_ref<'a>(
         None => {
             let mut cursor = Cursor::new(chunk.data);
             let cursor_ref = cursor.borrow_mut();
-            try_seek!(
-                cursor_ref,
-                string_ref.offset.wrapping_add(BINXML_NAME_LINK_SIZE),
-                "Cache missed string"
+            let name_offset = string_ref.offset.checked_add(BINXML_NAME_LINK_SIZE).ok_or(
+                EvtxError::FailedToCreateRecordModel("Invalid BinXML name offset"),
             )?;
+            try_seek!(cursor_ref, name_offset, "Cache missed string")?;
 
             let string = BinXmlName::from_stream(cursor_ref)?;
             Ok(Cow::Owned(string))
@@ -409,4 +408,20 @@ pub fn expand_templates<'a>(
     }
 
     Ok(stack)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{EvtxChunkData, ParserSettings};
+    use std::sync::Arc;
+
+    #[test]
+    fn an_invalid_name_offset_cannot_wrap_into_the_chunk_header() {
+        let sample = include_bytes!("../../samples/security.evtx");
+        let mut data = EvtxChunkData::new(sample[4096..4096 + 65536].to_vec(), true).unwrap();
+        let chunk = data.parse(Arc::new(ParserSettings::default())).unwrap();
+        let name = BinXmlNameRef { offset: u32::MAX };
+        assert!(expand_string_ref(&name, &chunk).is_err());
+    }
 }

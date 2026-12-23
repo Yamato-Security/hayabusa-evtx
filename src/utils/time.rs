@@ -4,6 +4,17 @@ use crate::evtx_parser::ReadSeek;
 use byteorder::ReadBytesExt;
 use chrono::prelude::*;
 
+/// A Windows FILETIME counts 100 ns ticks since 1601. Split it before
+/// converting units so even extreme inputs cannot overflow.
+pub(crate) fn read_filetime<R: ReadSeek>(r: &mut R) -> DeserializationResult<DateTime<Utc>> {
+    const TICKS_PER_SECOND: u64 = 10_000_000;
+    const WINDOWS_TO_UNIX_SECONDS: i64 = 11_644_473_600;
+    let ticks = try_read!(r, u64, "FILETIME")?;
+    let seconds = (ticks / TICKS_PER_SECOND) as i64 - WINDOWS_TO_UNIX_SECONDS;
+    let nanos = (ticks % TICKS_PER_SECOND) as u32 * 100;
+    DateTime::from_timestamp(seconds, nanos).ok_or(DeserializationError::InvalidDateTimeError)
+}
+
 pub fn read_systemtime<R: ReadSeek>(r: &mut R) -> DeserializationResult<DateTime<Utc>> {
     let year = i32::from(try_read!(r, u16)?);
     let month = u32::from(try_read!(r, u16)?);
@@ -45,7 +56,27 @@ mod tests {
 
     use chrono::{Datelike, NaiveDate, TimeZone, Utc};
 
-    use super::read_systemtime;
+    use super::{read_filetime, read_systemtime};
+
+    #[test]
+    fn filetime_ticks_cover_pre_epoch_extreme_and_truncated_values() {
+        let read = |ticks: u64| read_filetime(&mut Cursor::new(ticks.to_le_bytes()));
+        assert_eq!(read(0).unwrap().to_rfc3339(), "1601-01-01T00:00:00+00:00");
+        assert_eq!(
+            read(116_444_735_999_999_999).unwrap().to_rfc3339(),
+            "1969-12-31T23:59:59.999999900+00:00"
+        );
+        assert_eq!(
+            read(116_444_736_000_000_001)
+                .unwrap()
+                .timestamp_subsec_nanos(),
+            100
+        );
+        let max = read(u64::MAX).unwrap();
+        assert_eq!(max.timestamp(), 1_833_029_933_770);
+        assert_eq!(max.timestamp_subsec_nanos(), 955_161_500);
+        assert!(read_filetime(&mut Cursor::new([0u8; 7])).is_err());
+    }
 
     #[test]
     fn test_date_with_too_many_milliseconds_is_an_error() {

@@ -5,6 +5,41 @@ use evtx::{EvtxParser, ParserSettings};
 use serde_json::Value;
 
 #[test]
+fn event_and_header_filetimes_keep_the_last_tick_without_changing_json() {
+    // The first record in security.evtx has sub-microsecond precision. Set
+    // its header a tick earlier so swapping the two sources also fails.
+    let mut bytes = std::fs::read(regular_sample()).unwrap();
+    let header = 0x1000 + 512 + 16;
+    let ticks = 131_124_751_716_816_408u64;
+    assert_eq!(bytes[header..header + 8], ticks.to_le_bytes());
+    bytes[header..header + 8].copy_from_slice(&(ticks - 1).to_le_bytes());
+    for separate in [false, true] {
+        let settings = ParserSettings::new()
+            .num_threads(1)
+            .separate_json_attributes(separate);
+        let mut parser = EvtxParser::from_buffer(bytes.clone())
+            .unwrap()
+            .with_configuration(settings);
+        let plain = parser.records_json_value().next().unwrap().unwrap();
+        let (record, time) = parser
+            .serialized_records(|r| r?.into_json_value_with_event_time())
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(record, plain);
+        assert_eq!(record.timestamp.timestamp_subsec_nanos(), 681_640_700);
+        assert_eq!(time.unwrap().timestamp_subsec_nanos(), 681_640_800);
+        let system = &record.data["Event"]["System"];
+        let attrs = if separate {
+            &system["TimeCreated_attributes"]
+        } else {
+            &system["TimeCreated"]["#attributes"]
+        };
+        assert_eq!(attrs["SystemTime"], "2016-07-08T18:12:51.681640Z");
+    }
+}
+
+#[test]
 fn test_event_xml_sample() {
     ensure_env_logger_initialized();
     let evtx_file = include_bytes!("../samples/security.evtx");

@@ -52,6 +52,8 @@ evtx_dump = ["clap", "dialoguer", "indoc", "anyhow"]
 multithreading = ["rayon"]
 
 [dev-dependencies]
+# Parser unit tests also run without the optional evtx_dump CLI.
+anyhow = "1"
 insta = { version = "=1", features = ["json"] }
 pretty_assertions = "1.*"
 criterion = "0.8"

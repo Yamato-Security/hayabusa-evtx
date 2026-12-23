@@ -7,4 +7,5 @@ pub use self::binxml_utils::{
     read_utf16_by_size,
 };
 pub use self::hexdump::dump_stream;
+pub(crate) use self::time::read_filetime;
 pub use self::time::read_systemtime;

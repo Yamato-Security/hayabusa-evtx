@@ -1,5 +1,5 @@
 mod fixtures;
-use evtx::EvtxParser;
+use evtx::{EvtxParser, ParserSettings, RecordAllocation};
 use fixtures::*;
 
 const CHUNK_START: usize = 0x1000;
@@ -161,6 +161,112 @@ fn records_after_a_record_size_that_is_too_small_are_returned() {
         });
         assert_eq!(count_records(data), (2260, 1), "size {size}");
     }
+}
+
+/// A count alone cannot distinguish a real record from a false hit inside damaged data.
+fn check_skipped_record(data: Vec<u8>, damaged: u64) {
+    for recover_empty in [false, true] {
+        let mut parser = EvtxParser::from_buffer(data[..CHUNK_START + CHUNK_SIZE].to_vec())
+            .unwrap()
+            .with_configuration(
+                ParserSettings::default()
+                    .parse_empty_chunks(recover_empty)
+                    .validate_checksums(true),
+            );
+        let mut records = parser.records_json_value();
+        for id in 1..=91_u64 {
+            let record = records.next().expect("lost the rest of the chunk");
+            if id == damaged {
+                assert!(record.is_err(), "the damaged record must report an error");
+                continue;
+            }
+            let row = record.unwrap();
+            assert_eq!(row.allocation, RecordAllocation::Allocated);
+            assert_eq!(row.event_record_id, id);
+            assert_eq!(row.data["Event"]["System"]["EventRecordID"], id);
+        }
+        assert!(records.next().is_none());
+    }
+}
+
+#[test]
+fn oversized_record_cannot_hide_later_records() {
+    for size in [u32::MAX, CHUNK_SIZE as u32, 28] {
+        let data = sample_with_damaged_chunk(|chunk, offsets| {
+            chunk[offsets[2] + 4..offsets[2] + 8].copy_from_slice(&size.to_le_bytes());
+        });
+        check_skipped_record(data, 3);
+    }
+    // These lengths fit in the chunk. One ends inside the next record, the
+    // other skips precisely over it. Neither agrees with the trailing size.
+    for extra in [0, 8] {
+        let data = sample_with_damaged_chunk(|chunk, offsets| {
+            let size = (offsets[4] - offsets[2] + extra) as u32;
+            chunk[offsets[2] + 4..offsets[2] + 8].copy_from_slice(&size.to_le_bytes());
+        });
+        check_skipped_record(data, 3);
+    }
+}
+
+#[test]
+fn next_records_size_cannot_masquerade_as_a_trailer() {
+    // Record 83 is 440 bytes and record 84 is 448. Extending 83 by eight
+    // bytes puts 84's length exactly where 83's copied length would be.
+    let data = sample_with_damaged_chunk(|chunk, offsets| {
+        let size = (offsets[83] - offsets[82] + 8) as u32;
+        assert_eq!(size, read_u32(chunk, offsets[83] + 4));
+        chunk[offsets[82] + 4..offsets[82] + 8].copy_from_slice(&size.to_le_bytes());
+    });
+    check_skipped_record(data, 83);
+}
+
+#[test]
+fn a_size_match_with_no_binxml_is_not_an_event() {
+    for length in [28_usize, 40] {
+        let data = sample_with_damaged_chunk(|chunk, offsets| {
+            chunk[offsets[2]] = 0;
+            let start = offsets[2] + 64;
+            let bytes = &mut chunk[start..start + length];
+            bytes.fill(0);
+            bytes[..4].copy_from_slice(b"**\0\0");
+            bytes[4..8].copy_from_slice(&(length as u32).to_le_bytes());
+            bytes[length - 4..].copy_from_slice(&(length as u32).to_le_bytes());
+        });
+        check_skipped_record(data, 3);
+    }
+}
+
+#[test]
+fn a_bad_size_copy_alone_does_not_discard_a_readable_record() {
+    let data = sample_with_damaged_chunk(|chunk, offsets| {
+        chunk[offsets[3] - 4..offsets[3]].fill(0);
+    });
+    assert_eq!(count_records(data), (2261, 0));
+}
+
+#[test]
+fn a_record_cannot_use_slack_to_finish_its_payload() {
+    let data = sample_with_damaged_chunk(|chunk, offsets| {
+        let free = offsets[90] as u32 + 32;
+        chunk[48..52].copy_from_slice(&free.to_le_bytes());
+    });
+    assert_eq!(count_records(data), (2260, 1));
+}
+
+#[test]
+fn torn_chunk_preserves_the_first_later_record_and_its_data() {
+    // The previous record's declared size overlaps this record by eight bytes.
+    // The chunk's ID range describes the old data, but the header and event agree.
+    let mut parser = EvtxParser::from_path(sample_with_a_bad_checksum()).unwrap();
+    let mut found = parser
+        .records_json_value()
+        .flatten()
+        .filter(|record| record.event_record_id == 6_951_741);
+    let record = found.next().expect("missing RDP disconnect");
+    assert_eq!(record.data["Event"]["System"]["EventRecordID"], 6_951_741);
+    assert_eq!(record.data["Event"]["System"]["EventID"], 103);
+    assert_eq!(record.data["Event"]["EventData"]["ReasonCode"], 14);
+    assert!(found.next().is_none());
 }
 
 #[test]

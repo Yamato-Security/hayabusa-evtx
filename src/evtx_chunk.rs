@@ -23,8 +23,8 @@ use std::collections::VecDeque;
 
 const EVTX_CHUNK_HEADER_SIZE: usize = 512;
 const EVTX_RECORD_SIGNATURE: &[u8] = b"\x2a\x2a\x00\x00";
-/// The record header (24 bytes) and the copy of the size at the end of the record (4 bytes).
-const EVTX_RECORD_MIN_SIZE: usize = 24 + 4;
+const RECORD_HEADER_SIZE: usize = 24;
+const RECORD_TRAILER_SIZE: usize = 4;
 
 bitflags! {
     #[derive(Debug)]
@@ -265,41 +265,60 @@ pub struct IterChunkRecords<'a> {
 }
 
 impl IterChunkRecords<'_> {
-    /// Move to the next intact record after a record with an invalid header, or end the walk
-    /// if the allocated part of the chunk has none.
-    ///
-    /// The size of the damaged record cannot be trusted, so this searches for the next record
-    /// signature. The same bytes can also occur in the data of a record: a match only counts
-    /// if the record fits before the free space and ends with a copy of its size.
-    fn skip_damaged_record(&mut self) {
+    fn record_limit(&self) -> usize {
         if self.offset_array.is_some() {
-            // The next offset comes from the array.
-            return;
+            // Empty-page recovery has its own offsets and no allocated record area.
+            self.chunk.data.len()
+        } else {
+            self.chunk
+                .data
+                .len()
+                .min(self.chunk.header.free_space_offset as usize)
         }
+    }
 
+    /// A signature and matching size fields can also appear inside a damaged payload.
+    /// Require a plausible BinXML start. The last record offset is inclusive, but the
+    /// IDs in the chunk header can belong to an older write in a torn chunk.
+    fn next_record_before(&self, before: usize) -> Option<u64> {
         let data = self.chunk.data;
         let header = self.chunk.header;
-        let end = data.len().min(header.free_space_offset as usize);
+        let end = self.record_limit();
         let is_record = |start: usize| {
             let record = &data[start..end];
             let Some(size_bytes) = record.get(4..8) else {
                 return false;
             };
             let size = LittleEndian::read_u32(size_bytes) as usize;
-            header.has_record_at(start as u64, data.len())
-                && size >= EVTX_RECORD_MIN_SIZE
-                && record.get(size - 4..size) == Some(size_bytes)
+            if size <= RECORD_HEADER_SIZE + RECORD_TRAILER_SIZE + 4
+                || record.get(size - RECORD_TRAILER_SIZE..size) != Some(size_bytes)
+            {
+                return false;
+            }
+            // A fragment starts with a header followed by an element or template.
+            // Also allow a processing instruction before the fragment.
+            matches!(
+                &record[RECORD_HEADER_SIZE..size - RECORD_TRAILER_SIZE],
+                [0x0f, 1, 1, 0, 0x01 | 0x41 | 0x0c, ..] | [0x0a, ..]
+            )
         };
 
         let search_start = self.offset_from_chunk_start as usize + 1;
-        let next_record = data.get(search_start..end).and_then(|rest| {
-            memmem::find_iter(rest, EVTX_RECORD_SIGNATURE)
-                .map(|position| search_start + position)
-                .find(|start| is_record(*start))
-        });
+        // Include the last three bytes needed for a signature straddling 'before'.
+        let search_end = end.min(before.saturating_add(EVTX_RECORD_SIGNATURE.len() - 1));
+        memmem::find_iter(data.get(search_start..search_end)?, EVTX_RECORD_SIGNATURE)
+            .map(|position| search_start + position)
+            .take_while(|&start| header.has_record_at(start as u64, data.len()))
+            .find(|&start| is_record(start))
+            .map(|start| start as u64)
+    }
 
-        match next_record {
-            Some(start) => self.offset_from_chunk_start = start as u64,
+    fn skip_damaged_record(&mut self) {
+        if self.offset_array.is_some() {
+            return;
+        }
+        match self.next_record_before(self.record_limit()) {
+            Some(start) => self.offset_from_chunk_start = start,
             None => self.exhausted = true,
         }
     }
@@ -327,7 +346,9 @@ impl<'a> Iterator for IterChunkRecords<'a> {
             return None;
         }
 
-        let mut cursor = Cursor::new(&self.chunk.data[self.offset_from_chunk_start as usize..]);
+        let start = self.offset_from_chunk_start as usize;
+        let remaining = &self.chunk.data[start..self.record_limit()];
+        let mut cursor = Cursor::new(remaining);
 
         let record_header = match EvtxRecordHeader::from_reader(&mut cursor) {
             Ok(record_header) => record_header,
@@ -348,47 +369,63 @@ impl<'a> Iterator for IterChunkRecords<'a> {
             }
         };
 
+        let invalid_record = |reason: &'static str| EvtxError::FailedToParseRecord {
+            record_id: record_header.event_record_id,
+            source: Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, reason).into()),
+        };
+        let size = record_header.data_size as usize;
+        if binxml_data_size <= 4 || size > remaining.len() {
+            self.skip_damaged_record();
+            return Some(Err(invalid_record(
+                "missing or truncated EVTX record payload",
+            )));
+        }
+        let end = start + size;
+        // A torn write can replace the end of an older record with a new one.
+        // The next record's length can even look like a matching trailer.
+        // Keep an event with a bad trailer if no other record overlaps it.
+        let last = self.chunk.header.last_event_record_data_offset as usize;
+        let expects_next = if last < EVTX_CHUNK_HEADER_SIZE {
+            size < remaining.len()
+        } else {
+            start < last
+        };
+        let bad_trailer = remaining[size - RECORD_TRAILER_SIZE..size] != remaining[4..8];
+        let bad_boundary = expects_next && !remaining[size..].starts_with(EVTX_RECORD_SIGNATURE);
+        if self.offset_array.is_none()
+            && (bad_trailer || bad_boundary)
+            && let Some(next) = self.next_record_before(end)
+        {
+            self.offset_from_chunk_start = next;
+            return Some(Err(invalid_record(
+                "inconsistent EVTX record length overlaps another record",
+            )));
+        }
+
         trace!("Need to deserialize {binxml_data_size} bytes of binxml");
 
-        // `EvtxChunk` only owns `template_table`, which we want to loan to the Deserializer.
-        // `data` and `string_cache` are both references and are `Copy`ed when passed to init.
-        // We avoid creating new references so that `BinXmlDeserializer` can still generate 'a data.
+        // Advance once even if token parsing fails. Bound reads to this record
+        // while keeping the entire chunk available for shared names and templates.
+        self.offset_from_chunk_start = end as u64;
         let deserializer = BinXmlDeserializer::init(
-            self.chunk.data,
-            self.offset_from_chunk_start + cursor.position(),
+            &self.chunk.data[..end - RECORD_TRAILER_SIZE],
+            start as u64 + cursor.position(),
             Some(self.chunk),
             false,
             self.settings.get_ansi_codec(),
         );
-
-        let mut tokens = vec![];
-        let iter = match deserializer
+        let tokens = match deserializer
             .iter_tokens(Some(binxml_data_size))
-            .map_err(|e| EvtxError::FailedToParseRecord {
-                record_id: record_header.event_record_id,
-                source: Box::new(EvtxError::DeserializationError(e)),
-            }) {
-            Ok(iter) => iter,
-            Err(err) => return Some(Err(err)),
-        };
-
-        for token in iter {
-            match token.map_err(|e| EvtxError::FailedToParseRecord {
-                source: Box::new(EvtxError::DeserializationError(e)),
-                record_id: record_header.event_record_id,
-            }) {
-                Ok(token) => tokens.push(token),
-                Err(err) => {
-                    self.offset_from_chunk_start += u64::from(record_header.data_size);
-                    return Some(Err(err));
-                }
+            .and_then(|iter| iter.collect())
+        {
+            Ok(tokens) => tokens,
+            Err(err) => {
+                return Some(Err(EvtxError::FailedToParseRecord {
+                    record_id: record_header.event_record_id,
+                    source: Box::new(EvtxError::DeserializationError(err)),
+                }));
             }
-        }
-
-        if self.offset_array.is_none() {
-            // Update the offset_from_chunk_start if we are not using an offset_array
-            self.offset_from_chunk_start += u64::from(record_header.data_size);
-        }
+        };
 
         Some(Ok(EvtxRecord {
             allocation,

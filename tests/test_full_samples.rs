@@ -115,7 +115,8 @@ fn test_parses_sample_with_irregular_boolean_values() {
 
 #[test]
 fn test_dirty_sample_with_a_bad_checksum() {
-    test_full_sample(sample_with_a_bad_checksum(), 1963, 12)
+    // Include the disconnect at the start of the later write in chunk 13.
+    test_full_sample(sample_with_a_bad_checksum(), 1964, 11)
 }
 
 #[test]

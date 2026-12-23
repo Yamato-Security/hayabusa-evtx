@@ -6,6 +6,7 @@ use crate::model::xml::{BinXmlPI, XmlElement};
 use crate::xml_output::BinXmlOutput;
 
 use crate::binxml::name::BinXmlName;
+use chrono::{DateTime, Utc};
 use core::borrow::BorrowMut;
 use log::trace;
 use quick_xml::escape::unescape;
@@ -16,6 +17,8 @@ pub struct JsonOutput {
     map: Value,
     stack: Vec<String>,
     separate_json_attributes: bool,
+    capture_event_time: bool,
+    pub(crate) event_time: Option<DateTime<Utc>>,
 }
 
 impl JsonOutput {
@@ -24,6 +27,15 @@ impl JsonOutput {
             map: Value::Object(Map::new()),
             stack: vec![],
             separate_json_attributes: settings.should_separate_json_attributes(),
+            capture_event_time: false,
+            event_time: None,
+        }
+    }
+
+    pub(crate) fn with_event_time(settings: &ParserSettings) -> Self {
+        Self {
+            capture_event_time: true,
+            ..Self::new(settings)
         }
     }
 
@@ -191,6 +203,19 @@ impl JsonOutput {
         name: &str,
     ) -> SerializationResult<()> {
         trace!("insert_node_with_attributes");
+        // Read the typed value before serialization drops its last digit. Ignore
+        // any similarly named fields under EventData or UserData.
+        if self.capture_event_time && name == "TimeCreated" && self.stack == ["Event", "System"] {
+            self.event_time = element
+                .attributes
+                .iter()
+                .rev()
+                .find(|attr| attr.name.as_str() == "SystemTime")
+                .and_then(|attr| match attr.value.as_ref() {
+                    BinXmlValue::FileTimeType(time) => Some(*time),
+                    _ => None,
+                });
+        }
         self.stack.push(name.to_owned());
 
         let mut attributes = Map::new();
@@ -513,6 +538,37 @@ mod tests {
             name: Cow::Owned(BinXmlName::from_str("Dummy")),
             attributes: vec![],
         }
+    }
+
+    #[test]
+    fn capture_only_the_binary_time_of_the_system_element() {
+        let mut out = JsonOutput::with_event_time(&ParserSettings::new());
+        let mut time = event_to_element(
+            BytesStart::new("TimeCreated").with_attributes([("SystemTime", "text")]),
+        );
+        let system = XmlElement {
+            name: Cow::Owned(BinXmlName::from_str("System")),
+            attributes: vec![],
+        };
+        let event = XmlElement {
+            name: Cow::Owned(BinXmlName::from_str("Event")),
+            attributes: vec![],
+        };
+        out.visit_open_start_element(&event).unwrap();
+        out.visit_open_start_element(&system).unwrap();
+        out.visit_open_start_element(&time).unwrap();
+        assert!(out.event_time.is_none());
+        out.visit_close_element(&time).unwrap();
+        out.visit_close_element(&system).unwrap();
+        let data = XmlElement {
+            name: Cow::Owned(BinXmlName::from_str("EventData")),
+            attributes: vec![],
+        };
+        out.visit_open_start_element(&data).unwrap();
+        time.attributes[0].value =
+            Cow::Owned(BinXmlValue::FileTimeType(chrono::DateTime::UNIX_EPOCH));
+        out.visit_open_start_element(&time).unwrap();
+        assert!(out.event_time.is_none());
     }
 
     fn event_to_element(event: BytesStart) -> XmlElement {

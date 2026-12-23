@@ -66,7 +66,7 @@ impl EvtxRecordHeader {
 
         let size = try_read!(input, u32)?;
         let record_id = try_read!(input, u64)?;
-        let timestamp = try_read!(input, filetime)?;
+        let timestamp = crate::utils::read_filetime(input)?;
 
         Ok(EvtxRecordHeader {
             data_size: size,
@@ -103,22 +103,47 @@ impl EvtxRecord<'_> {
         Ok(())
     }
 
-    /// Consumes the record, returning a `EvtxRecordWithJsonValue` with the `serde_json::Value` data.
+    /// Serialize the record as a JSON value.
     pub fn into_json_value(self) -> Result<SerializedEvtxRecord<serde_json::Value>> {
-        let mut output_builder = JsonOutput::new(&self.settings);
+        let output = JsonOutput::new(&self.settings);
+        self.serialize_json_value(output).map(|(record, _)| record)
+    }
 
+    /// Return the normal JSON record and the original 100 ns FILETIME in
+    /// Event/System/TimeCreated/@SystemTime, when present. The record's
+    /// `timestamp` holds the header time. Text timestamps stay in the JSON
+    /// and have no binary FILETIME, so the second result is None for them.
+    pub fn into_json_value_with_event_time(
+        self,
+    ) -> Result<(
+        SerializedEvtxRecord<serde_json::Value>,
+        Option<DateTime<Utc>>,
+    )> {
+        let output = JsonOutput::with_event_time(&self.settings);
+        self.serialize_json_value(output)
+    }
+
+    fn serialize_json_value(
+        self,
+        mut output_builder: JsonOutput,
+    ) -> Result<(
+        SerializedEvtxRecord<serde_json::Value>,
+        Option<DateTime<Utc>>,
+    )> {
         let event_record_id = self.event_record_id;
         let timestamp = self.timestamp;
         let allocation = self.allocation.clone();
 
         self.into_output(&mut output_builder)?;
 
-        Ok(SerializedEvtxRecord {
+        let event_time = output_builder.event_time;
+        let record = SerializedEvtxRecord {
             event_record_id,
             timestamp,
             data: output_builder.into_value()?,
             allocation,
-        })
+        };
+        Ok((record, event_time))
     }
 
     /// Consumes the record and parse it, producing a JSON serialized record.

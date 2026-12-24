@@ -1,10 +1,11 @@
 # Changelog
 
-## Unreleased
+## [0.10.2 - 2026-12-24]
 
 - Keep 100 ns precision in record header timestamps and expose the original binary `SystemTime` alongside JSON data through `EvtxRecord::into_json_value_with_event_time()`. Serialized event fields keep their existing format.
 - Continue parsing the allocated part of a chunk after a damaged record signature or length. Report the damaged record and resume at the next validated record, even when a torn write leaves stale record IDs in the chunk header. (#100)
 - Handle malformed BinXML offsets, truncated values, recursive templates and invalid timestamps without panicking or reading into the next record. (#100)
+- Update `quick-xml` to 0.43 and refresh the locked dependencies.
 
 ## [0.10.1 - 2026-12-02]
 

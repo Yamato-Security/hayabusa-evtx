@@ -1,5 +1,5 @@
 mod fixtures;
-use evtx::EvtxParser;
+use evtx::{EvtxParser, ParserSettings, RecordAllocation};
 use fixtures::*;
 
 const CHUNK_START: usize = 0x1000;
@@ -129,4 +129,215 @@ fn invalid_free_space_offset_fails_checksum_validation() {
         chunk.header.free_space_offset = invalid;
         assert!(!chunk.validate_data_checksum());
     }
+}
+
+/// Apply `damage` to the first chunk of the sample, with the offsets of its 91 records.
+fn sample_with_damaged_chunk(damage: impl FnOnce(&mut [u8], &[usize])) -> Vec<u8> {
+    let mut data = sample();
+    let chunk = &mut data[CHUNK_START..CHUNK_START + CHUNK_SIZE];
+    let offsets = record_offsets(chunk);
+    assert_eq!(offsets.len(), 91);
+    damage(chunk, &offsets);
+    fix_records_checksum(chunk);
+    fix_header_checksum(chunk);
+    data
+}
+
+#[test]
+fn records_after_a_damaged_signature_are_returned() {
+    for index in [0, 2, 89] {
+        let data = sample_with_damaged_chunk(|chunk, offsets| {
+            chunk[offsets[index]..offsets[index] + 2].copy_from_slice(b"XX");
+        });
+        assert_eq!(count_records(data), (2260, 1), "record {index}");
+    }
+}
+
+#[test]
+fn records_after_a_record_size_that_is_too_small_are_returned() {
+    for size in [0_u32, 27] {
+        let data = sample_with_damaged_chunk(|chunk, offsets| {
+            chunk[offsets[2] + 4..offsets[2] + 8].copy_from_slice(&size.to_le_bytes());
+        });
+        assert_eq!(count_records(data), (2260, 1), "size {size}");
+    }
+}
+
+/// A count alone cannot distinguish a real record from a false hit inside damaged data.
+fn check_skipped_record(data: Vec<u8>, damaged: u64) {
+    for recover_empty in [false, true] {
+        let mut parser = EvtxParser::from_buffer(data[..CHUNK_START + CHUNK_SIZE].to_vec())
+            .unwrap()
+            .with_configuration(
+                ParserSettings::default()
+                    .parse_empty_chunks(recover_empty)
+                    .validate_checksums(true),
+            );
+        let mut records = parser.records_json_value();
+        for id in 1..=91_u64 {
+            let record = records.next().expect("lost the rest of the chunk");
+            if id == damaged {
+                assert!(record.is_err(), "the damaged record must report an error");
+                continue;
+            }
+            let row = record.unwrap();
+            assert_eq!(row.allocation, RecordAllocation::Allocated);
+            assert_eq!(row.event_record_id, id);
+            assert_eq!(row.data["Event"]["System"]["EventRecordID"], id);
+        }
+        assert!(records.next().is_none());
+    }
+}
+
+#[test]
+fn oversized_record_cannot_hide_later_records() {
+    for size in [u32::MAX, CHUNK_SIZE as u32, 28] {
+        let data = sample_with_damaged_chunk(|chunk, offsets| {
+            chunk[offsets[2] + 4..offsets[2] + 8].copy_from_slice(&size.to_le_bytes());
+        });
+        check_skipped_record(data, 3);
+    }
+    // These lengths fit in the chunk. One ends inside the next record, the
+    // other skips precisely over it. Neither agrees with the trailing size.
+    for extra in [0, 8] {
+        let data = sample_with_damaged_chunk(|chunk, offsets| {
+            let size = (offsets[4] - offsets[2] + extra) as u32;
+            chunk[offsets[2] + 4..offsets[2] + 8].copy_from_slice(&size.to_le_bytes());
+        });
+        check_skipped_record(data, 3);
+    }
+}
+
+#[test]
+fn next_records_size_cannot_masquerade_as_a_trailer() {
+    // Record 83 is 440 bytes and record 84 is 448. Extending 83 by eight
+    // bytes puts 84's length exactly where 83's copied length would be.
+    let data = sample_with_damaged_chunk(|chunk, offsets| {
+        let size = (offsets[83] - offsets[82] + 8) as u32;
+        assert_eq!(size, read_u32(chunk, offsets[83] + 4));
+        chunk[offsets[82] + 4..offsets[82] + 8].copy_from_slice(&size.to_le_bytes());
+    });
+    check_skipped_record(data, 83);
+}
+
+#[test]
+fn a_size_match_with_no_binxml_is_not_an_event() {
+    for length in [28_usize, 40] {
+        let data = sample_with_damaged_chunk(|chunk, offsets| {
+            chunk[offsets[2]] = 0;
+            let start = offsets[2] + 64;
+            let bytes = &mut chunk[start..start + length];
+            bytes.fill(0);
+            bytes[..4].copy_from_slice(b"**\0\0");
+            bytes[4..8].copy_from_slice(&(length as u32).to_le_bytes());
+            bytes[length - 4..].copy_from_slice(&(length as u32).to_le_bytes());
+        });
+        check_skipped_record(data, 3);
+    }
+}
+
+#[test]
+fn a_bad_size_copy_alone_does_not_discard_a_readable_record() {
+    let data = sample_with_damaged_chunk(|chunk, offsets| {
+        chunk[offsets[3] - 4..offsets[3]].fill(0);
+    });
+    assert_eq!(count_records(data), (2261, 0));
+}
+
+#[test]
+fn a_record_cannot_use_slack_to_finish_its_payload() {
+    let data = sample_with_damaged_chunk(|chunk, offsets| {
+        let free = offsets[90] as u32 + 32;
+        chunk[48..52].copy_from_slice(&free.to_le_bytes());
+    });
+    assert_eq!(count_records(data), (2260, 1));
+}
+
+#[test]
+fn torn_chunk_preserves_the_first_later_record_and_its_data() {
+    // The previous record's declared size overlaps this record by eight bytes.
+    // The chunk's ID range describes the old data, but the header and event agree.
+    let mut parser = EvtxParser::from_path(sample_with_a_bad_checksum()).unwrap();
+    let mut found = parser
+        .records_json_value()
+        .flatten()
+        .filter(|record| record.event_record_id == 6_951_741);
+    let record = found.next().expect("missing RDP disconnect");
+    assert_eq!(record.data["Event"]["System"]["EventRecordID"], 6_951_741);
+    assert_eq!(record.data["Event"]["System"]["EventID"], 103);
+    assert_eq!(record.data["Event"]["EventData"]["ReasonCode"], 14);
+    assert!(found.next().is_none());
+}
+
+#[test]
+fn adjacent_damaged_records_are_skipped_with_one_error() {
+    let data = sample_with_damaged_chunk(|chunk, offsets| {
+        for index in [2, 3, 50] {
+            chunk[offsets[index]..offsets[index] + 2].copy_from_slice(b"XX");
+        }
+    });
+    // The search after the third record cannot see the damaged fourth one.
+    assert_eq!(count_records(data), (2258, 2));
+}
+
+#[test]
+fn a_signature_in_the_data_of_a_damaged_record_is_not_a_record() {
+    // Sizes after the signature: too small (with 8 the size field is its own copy), past the end
+    // of the chunk, the largest value, and one that fits but has no copy at its end.
+    for size in [0_u32, 8, 27, CHUNK_SIZE as u32, u32::MAX, 40] {
+        let data = sample_with_damaged_chunk(|chunk, offsets| {
+            chunk[offsets[2]..offsets[2] + 2].copy_from_slice(b"XX");
+            let inside = offsets[2] + 64;
+            assert!(inside + 40 < offsets[3]);
+            chunk[inside..inside + 4].copy_from_slice(b"**\0\0");
+            chunk[inside + 4..inside + 8].copy_from_slice(&size.to_le_bytes());
+            chunk[inside + 36..inside + 40].copy_from_slice(&[0xff; 4]);
+        });
+        assert_eq!(count_records(data), (2260, 1), "size {size}");
+    }
+}
+
+#[test]
+fn a_binary_value_past_the_end_of_the_chunk_is_an_error() {
+    let data = sample_with_damaged_chunk(|chunk, offsets| {
+        chunk[offsets[2]..offsets[2] + 2].copy_from_slice(b"XX");
+        // The first value of a later record: 65535 bytes of binary data.
+        chunk[offsets[50] + 42..offsets[50] + 46].copy_from_slice(&[0xff, 0xff, 0x0e, 0x00]);
+    });
+    assert_eq!(count_records(data), (2259, 2));
+}
+
+#[test]
+fn a_damaged_last_record_ends_the_chunk() {
+    // The slack after the free space offset holds a complete record, which is not allocated.
+    let data = sample_with_damaged_chunk(|chunk, offsets| {
+        let last = offsets[90];
+        let previous = chunk[offsets[89]..last].to_vec();
+        chunk[last..last + 2].copy_from_slice(b"XX");
+        chunk[last + 2..last + 2 + previous.len()].copy_from_slice(&previous);
+        chunk[48..52].copy_from_slice(&((last + 2) as u32).to_le_bytes());
+    });
+    assert_eq!(count_records(data), (2260, 1));
+}
+
+#[test]
+fn a_template_that_contains_itself_is_an_error() {
+    let data = sample_with_damaged_chunk(|chunk, offsets| {
+        // The first record defines its template in place: a fragment header and a template
+        // instance with the offset of the definition, which starts with a 24 byte header.
+        let instance = offsets[0] + 24 + 4;
+        let definition = read_u32(chunk, instance + 6);
+        assert_eq!(chunk[instance], 0x0c);
+        assert_eq!(definition as usize, instance + 10);
+
+        // Replace the root element of the template with an instance of the same template
+        // that has no substitutions, and an end of stream token.
+        let root = definition as usize + 24 + 4;
+        chunk.copy_within(instance..instance + 10, root);
+        chunk[root + 10..root + 15].fill(0);
+    });
+    let (ok, errors) = count_records(data);
+
+    assert!(errors > 0);
+    assert_eq!(ok + errors, 2261);
 }

@@ -115,13 +115,14 @@ fn test_parses_sample_with_irregular_boolean_values() {
 
 #[test]
 fn test_dirty_sample_with_a_bad_checksum() {
-    test_full_sample(sample_with_a_bad_checksum(), 1910, 4)
+    // Include the disconnect at the start of the later write in chunk 13.
+    test_full_sample(sample_with_a_bad_checksum(), 1964, 11)
 }
 
 #[test]
 fn test_dirty_sample_with_a_bad_checksum_2() {
     // TODO: investigate 2 failing records
-    test_full_sample(sample_with_a_bad_checksum_2(), 1774, 2)
+    test_full_sample(sample_with_a_bad_checksum_2(), 1795, 2)
 }
 
 #[test]
@@ -131,7 +132,7 @@ fn test_dirty_sample_with_a_chunk_past_zeros() {
 
 #[test]
 fn test_dirty_sample_with_a_bad_chunk_magic() {
-    test_full_sample(sample_with_a_bad_chunk_magic(), 270, 5)
+    test_full_sample(sample_with_a_bad_chunk_magic(), 301, 5)
 }
 
 #[test]
@@ -225,5 +226,5 @@ fn test_sample_with_zero_data_size_event() {
         }
         count += 1;
     }
-    assert_eq!(count, 336, "Single threaded iteration failed");
+    assert_eq!(count, 450, "Single threaded iteration failed");
 }

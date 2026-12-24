@@ -22,7 +22,6 @@ use crate::AnsiCodec;
 use crate::evtx_chunk::EvtxChunk;
 
 use std::io::Cursor;
-use std::mem;
 
 pub struct IterTokens<'a> {
     cursor: Cursor<&'a [u8]>,
@@ -210,29 +209,19 @@ impl<'a> IterTokens<'a> {
             _ => {}
         }
 
-        let yield_value = match self.read_next_token(&mut cursor) {
-            Ok(t) => {
-                if let BinXMLRawToken::EndOfStream = t {
-                    self.eof = true;
-                }
-                let deserialized_token_result = self.visit_token(&mut cursor, t);
-
-                debug_assert!(
-                    cursor.position() >= offset_from_chunk_start,
-                    "Invalid state, cursor position at entering loop {}, now at {}",
-                    offset_from_chunk_start,
-                    cursor.position()
-                );
-
-                Some(deserialized_token_result)
-            }
-            Err(e) => Some(Err(e)),
-        };
-        let total_read = cursor.position() - offset_from_chunk_start;
-        self.data_read_so_far += total_read as u32;
-
-        mem::swap(&mut self.cursor, &mut cursor);
-        yield_value
+        let token = self.read_next_token(&mut cursor).and_then(|t| {
+            self.eof = matches!(t, BinXMLRawToken::EndOfStream);
+            self.visit_token(&mut cursor, t)
+        });
+        if token.is_err() {
+            // Failed reads may leave the cursor before the token or at the same
+            // unreadable byte. Report the error once and finish this fragment.
+            self.eof = true;
+        } else {
+            self.data_read_so_far += (cursor.position() - offset_from_chunk_start) as u32;
+            self.cursor = cursor;
+        }
+        Some(token)
     }
 }
 
@@ -250,6 +239,17 @@ mod tests {
     use crate::evtx_chunk::EvtxChunkData;
     use crate::{ParserSettings, ensure_env_logger_initialized};
     use std::sync::Arc;
+
+    #[test]
+    fn test_reading_a_token_past_the_end_of_the_data_is_an_error() {
+        let data = [0; 16];
+        let codec = ParserSettings::default().get_ansi_codec();
+        let deserializer = super::BinXmlDeserializer::init(&data, 1000, None, false, codec);
+        let mut tokens = deserializer.iter_tokens(Some(8)).unwrap();
+
+        assert!(tokens.next().unwrap().is_err());
+        assert!(tokens.next().is_none());
+    }
 
     #[test]
     fn test_reads_a_single_record() {

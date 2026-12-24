@@ -280,7 +280,9 @@ pub fn read_open_start_element(
     // This is a heuristic, sometimes `dependency_identifier` is not present even though it should have been.
     // This will result in interpreting garbage bytes as the data size.
     // We try to recover from this situation by rolling back the cursor and trying again, without reading the `dependency_identifier`.
-    if let Some(c) = chunk
+    // Without a `dependency_identifier` only 4 bytes were read, so rolling back 6 would move before this token.
+    if !is_substitution
+        && let Some(c) = chunk
         && data_size >= c.data.len() as u32
     {
         warn!(

@@ -54,7 +54,7 @@ pub struct XmlOutput<W: Write> {
 impl<W: Write> XmlOutput<W> {
     pub fn with_writer(target: W, settings: &ParserSettings) -> Self {
         let writer = if settings.should_indent() {
-            Writer::new_with_indent(target, b' ', 2)
+            Writer::new_with_indent(target, ' ', 2)
         } else {
             Writer::new(target)
         };

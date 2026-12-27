@@ -223,6 +223,7 @@ impl ParserSettings {
         self
     }
 
+    /// Recover records from empty chunks and the slack of in-use chunks.
     pub fn parse_empty_chunks(mut self, parse_empty_chunks: bool) -> Self {
         self.parse_empty_chunks = parse_empty_chunks;
 

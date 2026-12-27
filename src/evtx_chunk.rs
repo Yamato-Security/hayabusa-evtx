@@ -19,7 +19,7 @@ use byteorder::{ByteOrder, LittleEndian, ReadBytesExt};
 use std::sync::Arc;
 
 use memchr::memmem;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 const EVTX_CHUNK_HEADER_SIZE: usize = 512;
 const EVTX_RECORD_SIGNATURE: &[u8] = b"\x2a\x2a\x00\x00";
@@ -200,8 +200,8 @@ impl<'chunk> EvtxChunk<'chunk> {
     /// resulting records.
     pub fn iter(&mut self) -> IterChunkRecords<'_> {
         let mut offset_array: Option<VecDeque<usize>> = None;
-        // Currently we only support recovering records in empty pages, but, it could be
-        // possible to recover records from chunk slack in the future
+        // Empty pages have no allocated records. In-use chunks are scanned for
+        // slack only after the allocated record walk finishes.
         let recovery_type = RecordAllocation::EmptyPage;
 
         if self.settings.should_parse_empty_chunks() {
@@ -229,6 +229,7 @@ impl<'chunk> EvtxChunk<'chunk> {
             exhausted: false,
             offset_array,
             recovery_type,
+            allocated_records: HashSet::new(),
         }
     }
 }
@@ -258,16 +259,17 @@ pub struct IterChunkRecords<'a> {
     offset_from_chunk_start: u64,
     exhausted: bool,
     settings: Arc<ParserSettings>,
-    /// offset_array is used for record recovery when the page is empty
+    /// Candidate offsets for empty-page or slack recovery.
     offset_array: Option<VecDeque<usize>>,
-    /// The recovery method that represents the offset array
     recovery_type: RecordAllocation,
+    /// Exact record bytes already read from the allocated area (recovery only).
+    allocated_records: HashSet<&'a [u8]>,
 }
 
 impl IterChunkRecords<'_> {
     fn record_limit(&self) -> usize {
         if self.offset_array.is_some() {
-            // Empty-page recovery has its own offsets and no allocated record area.
+            // Recovered records can extend beyond the allocated record area.
             self.chunk.data.len()
         } else {
             self.chunk
@@ -277,6 +279,24 @@ impl IterChunkRecords<'_> {
         }
     }
 
+    /// Check a candidate's bounds, copied size and BinXML start before decoding.
+    fn candidate_record(record: &[u8]) -> Option<&[u8]> {
+        let size_bytes = record.get(4..8)?;
+        let size = LittleEndian::read_u32(size_bytes) as usize;
+        if size <= RECORD_HEADER_SIZE + RECORD_TRAILER_SIZE + 4
+            || record.get(size - RECORD_TRAILER_SIZE..size) != Some(size_bytes)
+        {
+            return None;
+        }
+        // A fragment starts with a header followed by an element or template.
+        // Also allow a processing instruction before the fragment.
+        matches!(
+            &record[RECORD_HEADER_SIZE..size - RECORD_TRAILER_SIZE],
+            [0x0f, 1, 1, 0, 0x01 | 0x41 | 0x0c, ..] | [0x0a, ..]
+        )
+        .then(|| &record[..size])
+    }
+
     /// A signature and matching size fields can also appear inside a damaged payload.
     /// Require a plausible BinXML start. The last record offset is inclusive, but the
     /// IDs in the chunk header can belong to an older write in a torn chunk.
@@ -284,32 +304,13 @@ impl IterChunkRecords<'_> {
         let data = self.chunk.data;
         let header = self.chunk.header;
         let end = self.record_limit();
-        let is_record = |start: usize| {
-            let record = &data[start..end];
-            let Some(size_bytes) = record.get(4..8) else {
-                return false;
-            };
-            let size = LittleEndian::read_u32(size_bytes) as usize;
-            if size <= RECORD_HEADER_SIZE + RECORD_TRAILER_SIZE + 4
-                || record.get(size - RECORD_TRAILER_SIZE..size) != Some(size_bytes)
-            {
-                return false;
-            }
-            // A fragment starts with a header followed by an element or template.
-            // Also allow a processing instruction before the fragment.
-            matches!(
-                &record[RECORD_HEADER_SIZE..size - RECORD_TRAILER_SIZE],
-                [0x0f, 1, 1, 0, 0x01 | 0x41 | 0x0c, ..] | [0x0a, ..]
-            )
-        };
-
         let search_start = self.offset_from_chunk_start as usize + 1;
         // Include the last three bytes needed for a signature straddling 'before'.
         let search_end = end.min(before.saturating_add(EVTX_RECORD_SIGNATURE.len() - 1));
         memmem::find_iter(data.get(search_start..search_end)?, EVTX_RECORD_SIGNATURE)
             .map(|position| search_start + position)
             .take_while(|&start| header.has_record_at(start as u64, data.len()))
-            .find(|&start| is_record(start))
+            .find(|&start| Self::candidate_record(&data[start..end]).is_some())
             .map(|start| start as u64)
     }
 
@@ -324,26 +325,65 @@ impl IterChunkRecords<'_> {
     }
 }
 
-impl<'a> Iterator for IterChunkRecords<'a> {
-    type Item = std::result::Result<EvtxRecord<'a>, EvtxError>;
+impl<'a> IterChunkRecords<'a> {
+    fn start_slack_recovery(&mut self) {
+        let free_space = self.chunk.header.free_space_offset as usize;
+        let last = self.chunk.header.last_event_record_data_offset as usize;
+        // Do not guess the slack boundary from an invalid or cleared header.
+        if !self.settings.should_parse_empty_chunks()
+            || free_space <= EVTX_CHUNK_HEADER_SIZE
+            || free_space > self.chunk.data.len()
+            || last >= free_space
+        {
+            return;
+        }
 
-    fn next(&mut self) -> Option<<Self as Iterator>::Item> {
+        self.recovery_type = RecordAllocation::Slack;
+        self.offset_from_chunk_start = free_space as u64;
+        self.offset_array = Some(
+            memmem::find_iter(&self.chunk.data[free_space..], EVTX_RECORD_SIGNATURE)
+                .map(|offset| free_space + offset)
+                .collect(),
+        );
+    }
+
+    fn next_record(&mut self) -> Option<Result<EvtxRecord<'a>, EvtxError>> {
         let mut allocation = RecordAllocation::Allocated;
 
-        if let Some(offset_array) = self.offset_array.as_mut() {
-            // If we are using an offset_array, we want to set the offset_from_chunk_start with those values
-            {
-                let value = offset_array.pop_back()?;
-                self.offset_from_chunk_start = value as u64;
-                allocation = self.recovery_type.clone();
-            }
-        } else if self.exhausted
-            || !self
-                .chunk
-                .header
-                .has_record_at(self.offset_from_chunk_start, self.chunk.data.len())
+        if self.offset_array.is_none()
+            && (self.exhausted
+                || !self
+                    .chunk
+                    .header
+                    .has_record_at(self.offset_from_chunk_start, self.chunk.data.len()))
         {
-            return None;
+            self.start_slack_recovery();
+            self.offset_array.as_ref()?;
+        }
+
+        if let Some(offset_array) = self.offset_array.as_mut() {
+            if self.recovery_type == RecordAllocation::Slack {
+                // Walk candidates forward, ignoring signatures inside a record
+                // already decoded and exact copies of allocated records.
+                loop {
+                    let offset = offset_array.pop_front()?;
+                    if offset < self.offset_from_chunk_start as usize {
+                        continue;
+                    }
+                    let Some(record) = Self::candidate_record(&self.chunk.data[offset..]) else {
+                        continue;
+                    };
+                    if self.allocated_records.contains(record) {
+                        self.offset_from_chunk_start = (offset + record.len()) as u64;
+                        continue;
+                    }
+                    self.offset_from_chunk_start = offset as u64;
+                    break;
+                }
+            } else {
+                self.offset_from_chunk_start = offset_array.pop_back()? as u64;
+            }
+            allocation = self.recovery_type.clone();
         }
 
         let start = self.offset_from_chunk_start as usize;
@@ -427,6 +467,9 @@ impl<'a> Iterator for IterChunkRecords<'a> {
             }
         };
 
+        if allocation == RecordAllocation::Allocated && self.settings.should_parse_empty_chunks() {
+            self.allocated_records.insert(&self.chunk.data[start..end]);
+        }
         Some(Ok(EvtxRecord {
             allocation,
             chunk: self.chunk,
@@ -435,6 +478,23 @@ impl<'a> Iterator for IterChunkRecords<'a> {
             tokens,
             settings: Arc::clone(&self.settings),
         }))
+    }
+}
+
+impl<'a> Iterator for IterChunkRecords<'a> {
+    type Item = Result<EvtxRecord<'a>, EvtxError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let result = self.next_record()?;
+            if self.recovery_type == RecordAllocation::Slack
+                && let Err(error) = &result
+            {
+                debug!("Skipping invalid slack record: {error}");
+                continue;
+            }
+            return Some(result);
+        }
     }
 }
 

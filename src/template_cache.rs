@@ -30,35 +30,31 @@ impl<'chunk> TemplateCache<'chunk> {
         let mut cursor = Cursor::new(data);
         let cursor_ref = cursor.borrow_mut();
 
-        // The end of the file can cut a chunk off after templates that its table links to. Keep
-        // the templates before the cut: a record reads a template that isn't cached where it is.
-        let cut_off = data.len() < EVTX_CHUNK_SIZE;
-
         for offset in offsets.iter().filter(|&&offset| offset > 0) {
-            let chain = (|| -> DeserializationResult<()> {
-                try_seek!(cursor_ref, offset, "first template")?;
+            try_seek!(cursor_ref, offset, "first template")?;
 
-                loop {
-                    let table_offset = cursor_ref.position() as ChunkOffset;
-                    let definition = read_template_definition(cursor_ref, None, ansi_codec)?;
-                    let next_template_offset = definition.header.next_template_offset;
-
-                    cache.insert(table_offset, definition);
-
-                    trace!("Next template will be at {next_template_offset}");
-
-                    if next_template_offset == 0 {
-                        return Ok(());
+            loop {
+                let table_offset = cursor_ref.position() as ChunkOffset;
+                // A short final chunk can end inside this chain. Other buckets may still
+                // contain complete definitions needed by the surviving records.
+                let definition = match read_template_definition(cursor_ref, None, ansi_codec) {
+                    Err(err) if data.len() < EVTX_CHUNK_SIZE => {
+                        trace!("Incomplete template chain at {table_offset}: {err}");
+                        break;
                     }
+                    entry => entry?,
+                };
+                let next_template_offset = definition.header.next_template_offset;
 
-                    try_seek!(cursor_ref, next_template_offset, "next template")?;
+                cache.insert(table_offset, definition);
+
+                trace!("Next template will be at {next_template_offset}");
+
+                if next_template_offset == 0 {
+                    break;
                 }
-            })();
-            if let Err(err) = chain {
-                if !cut_off {
-                    return Err(err);
-                }
-                trace!("Templates from offset {offset} end at the cut-off end of the chunk: {err}");
+
+                try_seek!(cursor_ref, next_template_offset, "next template")?;
             }
         }
 

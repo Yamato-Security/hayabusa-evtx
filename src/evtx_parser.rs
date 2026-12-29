@@ -332,13 +332,18 @@ impl<T: ReadSeek> EvtxParser<T> {
         validate_checksum: bool,
     ) -> Result<Option<EvtxChunkData>> {
         let mut chunk_data = Vec::with_capacity(EVTX_CHUNK_SIZE);
-        let chunk_offset = EVTX_FILE_HEADER_SIZE + chunk_number as usize * EVTX_CHUNK_SIZE;
+        // Keep the seek in u64 even on 32-bit Windows, where the last chunk may
+        // start beyond the 4 GiB boundary.
+        let chunk_offset = chunk_number
+            .checked_mul(EVTX_CHUNK_SIZE as u64)
+            .and_then(|n| n.checked_add(EVTX_FILE_HEADER_SIZE as u64))
+            .ok_or_else(|| EvtxError::calculation_error("EVTX chunk offset overflow".into()))?;
 
         trace!(
             "Offset `0x{chunk_offset:08x} ({chunk_offset})` - Reading chunk number `{chunk_number}`"
         );
 
-        data.seek(SeekFrom::Start(chunk_offset as u64))
+        data.seek(SeekFrom::Start(chunk_offset))
             .map_err(|e| EvtxError::FailedToParseChunk {
                 chunk_id: chunk_number,
                 source: Box::new(ChunkError::FailedToSeekToChunk(e)),
@@ -347,9 +352,18 @@ impl<T: ReadSeek> EvtxParser<T> {
         let amount_read = data
             .take(EVTX_CHUNK_SIZE as u64)
             .read_to_end(&mut chunk_data)
-            .map_err(|_| EvtxError::incomplete_chunk(chunk_number))?;
+            .map_err(|e| EvtxError::FailedToParseChunk {
+                chunk_id: chunk_number,
+                source: Box::new(ChunkError::FailedToReadChunk(e)),
+            })?;
 
         if amount_read < EVTX_CHUNK_HEADER_SIZE {
+            if chunk_data.starts_with(b"ElfChnk\0") {
+                return Err(EvtxError::TruncatedChunkHeader {
+                    chunk_id: chunk_number,
+                    length: amount_read,
+                });
+            }
             return Err(EvtxError::incomplete_chunk(chunk_number));
         }
 
@@ -779,13 +793,67 @@ mod tests {
     }
 
     #[test]
-    fn last_chunk_cut_off_in_its_header_is_left_out() {
-        ensure_env_logger_initialized();
-        for left in [1, 511] {
+    fn last_chunk_cut_off_in_a_recognizable_header_reports_the_loss() {
+        for left in [8, 511] {
+            let (ids, errors) = records_of_cut_off_log(left, ParserSettings::new());
+            assert!(matches!(errors.as_slice(),
+                [EvtxError::TruncatedChunkHeader {chunk_id: 25, length}] if *length == left));
+            assert_eq!(ids, (1..=2201).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn last_bytes_without_a_chunk_signature_are_ignored() {
+        for left in [1, 7] {
             let (ids, errors) = records_of_cut_off_log(left, ParserSettings::new());
             assert!(errors.is_empty(), "{errors:?}");
             assert_eq!(ids, (1..=2201).collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn a_chunk_beyond_four_gib_does_not_wrap_to_the_first_chunk() {
+        let mut reader = Cursor::new(include_bytes!("../samples/security.evtx").as_slice());
+        let result = EvtxParser::allocate_chunk(&mut reader, 65536, false);
+        assert!(matches!(
+            result,
+            Err(EvtxError::FailedToParseChunk {
+                chunk_id: 65536,
+                ..
+            })
+        ));
+        assert_eq!(
+            reader.position(),
+            (1u64 << 32) + EVTX_FILE_HEADER_SIZE as u64
+        );
+    }
+
+    #[test]
+    fn read_error_in_short_chunk_is_not_treated_as_eof() {
+        struct FailingReader(Cursor<Vec<u8>>);
+        impl Read for FailingReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0.position() >= EVTX_FILE_HEADER_SIZE as u64 {
+                    return Err(io::Error::other("read failed"));
+                }
+                self.0.read(buf)
+            }
+        }
+        impl Seek for FailingReader {
+            fn seek(&mut self, offset: SeekFrom) -> io::Result<u64> {
+                self.0.seek(offset)
+            }
+        }
+        let data = include_bytes!("../samples/security.evtx");
+        let reader = FailingReader(Cursor::new(data[..EVTX_FILE_HEADER_SIZE + 1000].to_vec()));
+        let mut parser = EvtxParser::from_read_seek(reader).unwrap();
+        let mut records = parser.records();
+        assert!(
+            matches!(records.next(), Some(Err(EvtxError::FailedToParseChunk {
+            chunk_id: 0, source,
+        })) if matches!(*source, ChunkError::FailedToReadChunk(_)))
+        );
+        assert!(records.next().is_none());
     }
 
     #[test]

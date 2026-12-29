@@ -1,8 +1,8 @@
 # Changelog
 
-## [0.10.3 - 2026-12-29]
+## [0.11.0 - 2026-12-29]
 
-- Read the records in a last chunk that the end of the file cuts off, for example after an interrupted copy. They were dropped without an error. The records that fit are now read, and the records that the cut removes are reported once as `EvtxError::TruncatedChunk`. A cut in the chunk's free space loses no records and reports no error. A chunk cut off inside its 512-byte header is still left out, as it holds no whole record. [Hayabusa #2019](https://github.com/Yamato-Security/hayabusa/issues/2019)
+- Read the records in a last chunk that the end of the file cuts off, for example after an interrupted copy. They were dropped without an error. The records that fit are now read, and the records that the cut removes are reported once as `EvtxError::TruncatedChunk`. A cut in the chunk's free space loses no records and reports no error. A recognizable but incomplete chunk header is reported separately. Padding after the last whole chunk is ignored. [Hayabusa #2019](https://github.com/Yamato-Security/hayabusa/issues/2019)
 
 ## [0.10.2 - 2026-12-24]
 

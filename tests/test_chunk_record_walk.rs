@@ -485,3 +485,23 @@ fn stale_template_references_in_slack_are_not_events_or_errors() {
         assert_eq!(ids, (1..=2261).collect::<Vec<_>>());
     }
 }
+
+#[test]
+fn slack_requires_readable_event_id_and_channel_names() {
+    for field in ["Channel", "EventID"] {
+        let data = sample_with_damaged_chunk(|chunk, offsets| {
+            shorten_first_chunk(chunk, offsets);
+            // A reused chunk can retain its template but overwrite some of
+            // the referenced names. System then parses as an ordinary object.
+            let encoded: Vec<_> = field.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let pos = chunk
+                .windows(encoded.len())
+                .position(|bytes| bytes == encoded)
+                .unwrap();
+            chunk[pos] = b'X';
+        });
+        // Allocated rows are still available for manual inspection, but the
+        // extra rows can no longer be identified as usable Windows events.
+        assert_eq!(recovered_ids(data), (1..=50).collect::<Vec<_>>(), "{field}");
+    }
+}

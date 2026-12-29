@@ -346,6 +346,21 @@ impl IterChunkRecords<'_> {
     }
 }
 
+/// A stale name table can still yield a JSON object called System. Require
+/// enough identity for a Windows event, without demanding an EventRecordID
+/// equal to the record header (exports can legitimately renumber records).
+fn slack_has_event_identity(event: &serde_json::Value) -> bool {
+    fn text_or_scalar(value: &serde_json::Value) -> &serde_json::Value {
+        value.get("#text").unwrap_or(value)
+    }
+    let system = &event["Event"]["System"];
+    let id = text_or_scalar(&system["EventID"]);
+    (id.is_u64() || id.as_str().is_some_and(|s| s.trim().parse::<u64>().is_ok()))
+        && text_or_scalar(&system["Channel"])
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
 impl<'a> IterChunkRecords<'a> {
     fn next_record(&mut self) -> Option<Result<EvtxRecord<'a>, EvtxError>> {
         let mut allocation = RecordAllocation::Allocated;
@@ -481,7 +496,7 @@ impl<'a> IterChunkRecords<'a> {
                 Ok(rendered) => rendered.data,
                 Err(error) => return Some(Err(error)),
             };
-            if !rendered["Event"]["System"].is_object() {
+            if !slack_has_event_identity(&rendered) {
                 return Some(Err(invalid_record("missing event system data in slack")));
             }
         }
@@ -579,6 +594,24 @@ mod tests {
     use crate::evtx_parser::EVTX_FILE_HEADER_SIZE;
 
     use std::io::Cursor;
+
+    #[test]
+    fn slack_accepts_zero_and_qualifiers_but_rejects_unreadable_fields() {
+        use serde_json::json;
+        let usable = |id, channel| {
+            slack_has_event_identity(&json!({
+                "Event": {"System": {"EventID": id, "Channel": channel}}
+            }))
+        };
+        assert!(usable(json!(0), json!("Application")));
+        assert!(usable(
+            json!({"#attributes": {"Qualifiers": 0}, "#text": "1000"}),
+            json!("Application")
+        ));
+        assert!(!usable(json!("bad"), json!("Application")));
+        assert!(!usable(json!(1), json!("  ")));
+        assert!(!usable(json!(null), json!("System")));
+    }
 
     #[test]
     fn test_parses_evtx_chunk_header() {

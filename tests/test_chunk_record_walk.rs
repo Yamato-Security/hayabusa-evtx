@@ -464,3 +464,24 @@ fn slack_returns_only_one_copy_of_identical_recovered_bytes() {
     let expected: Vec<_> = (1..=91).filter(|&id| id != 90).collect();
     assert_eq!(recovered_ids(data), expected);
 }
+
+#[test]
+fn stale_template_references_in_slack_are_not_events_or_errors() {
+    // The last used chunk retains bytes from the previous chunk. Some of those
+    // records still have a usable System template but their payload templates
+    // no longer exist at the offsets in the new chunk.
+    for threads in [1, 4] {
+        let mut parser = EvtxParser::from_buffer(sample())
+            .unwrap()
+            .with_configuration(
+                ParserSettings::default()
+                    .num_threads(threads)
+                    .parse_empty_chunks(true),
+            );
+        let ids = parser
+            .records_json_value()
+            .map(|row| row.unwrap().event_record_id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, (1..=2261).collect::<Vec<_>>());
+    }
+}

@@ -195,6 +195,16 @@ impl<'chunk> EvtxChunk<'chunk> {
         })
     }
 
+    pub(crate) fn slack_start(&self) -> Option<usize> {
+        let free = self.header.free_space_offset as usize;
+        let last = self.header.last_event_record_data_offset as usize;
+        (self.settings.should_parse_empty_chunks()
+            && free > EVTX_CHUNK_HEADER_SIZE
+            && free < self.data.len()
+            && last < free)
+            .then_some(free)
+    }
+
     /// Return an iterator of records from the chunk.
     /// See `IterChunkRecords` for a more detailed explanation regarding the lifetime scopes of the
     /// resulting records.
@@ -220,15 +230,11 @@ impl<'chunk> EvtxChunk<'chunk> {
                 if !found_signatures.is_empty() {
                     offset_array = Some(found_signatures);
                 }
-            } else {
-                let free = self.header.free_space_offset as usize;
-                let last = self.header.last_event_record_data_offset as usize;
-                if free > EVTX_CHUNK_HEADER_SIZE && free < self.data.len() && last < free {
-                    for position in memmem::find_iter(&self.data[free..], EVTX_RECORD_SIGNATURE) {
-                        let start = free + position;
-                        if IterChunkRecords::candidate_record(&self.data[start..]).is_some() {
-                            slack.push_back(start);
-                        }
+            } else if let Some(free) = self.slack_start() {
+                for position in memmem::find_iter(&self.data[free..], EVTX_RECORD_SIGNATURE) {
+                    let start = free + position;
+                    if IterChunkRecords::candidate_record(&self.data[start..]).is_some() {
+                        slack.push_back(start);
                     }
                 }
             }
@@ -460,18 +466,30 @@ impl<'a> IterChunkRecords<'a> {
             }
         };
 
-        if allocation == RecordAllocation::Slack || !self.slack.is_empty() {
-            self.offset_from_chunk_start = end as u64;
-            self.seen_records.insert(&self.chunk.data[start..end]);
-        }
-        Some(Ok(EvtxRecord {
+        let record = EvtxRecord {
             allocation,
             chunk: self.chunk,
             event_record_id: record_header.event_record_id,
             timestamp: record_header.timestamp,
             tokens,
             settings: Arc::clone(&self.settings),
-        }))
+        };
+        if record.allocation == RecordAllocation::Slack {
+            // Tokenization alone cannot prove that the referenced names and templates
+            // are still readable. Check only slack candidates before claiming their span.
+            let rendered = match record.clone().into_json_value() {
+                Ok(rendered) => rendered.data,
+                Err(error) => return Some(Err(error)),
+            };
+            if !rendered["Event"]["System"].is_object() {
+                return Some(Err(invalid_record("missing event system data in slack")));
+            }
+        }
+        if record.allocation == RecordAllocation::Slack || !self.slack.is_empty() {
+            self.offset_from_chunk_start = end as u64;
+            self.seen_records.insert(&self.chunk.data[start..end]);
+        }
+        Some(Ok(record))
     }
 }
 

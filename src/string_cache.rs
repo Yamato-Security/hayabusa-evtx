@@ -1,6 +1,7 @@
 use crate::ChunkOffset;
 use crate::binxml::name::{BinXmlName, BinXmlNameLink};
 use crate::err::DeserializationResult;
+use crate::evtx_parser::EVTX_CHUNK_SIZE;
 
 use hashbrown::HashMap;
 use log::trace;
@@ -21,8 +22,17 @@ impl StringCache {
 
             loop {
                 let string_position = cursor_ref.position() as ChunkOffset;
-                let link = BinXmlNameLink::from_stream(cursor_ref)?;
-                let name = BinXmlName::from_stream(cursor_ref)?;
+                // A final short chunk can end inside a linked name. Keep the previous
+                // names and try the other buckets rather than losing all complete records.
+                let entry = BinXmlNameLink::from_stream(cursor_ref)
+                    .and_then(|link| BinXmlName::from_stream(cursor_ref).map(|name| (link, name)));
+                let (link, name) = match entry {
+                    Err(err) if data.len() < EVTX_CHUNK_SIZE => {
+                        trace!("Incomplete string chain at {string_position}: {err}");
+                        break;
+                    }
+                    entry => entry?,
+                };
 
                 cache.insert(string_position, name);
 

@@ -1,5 +1,6 @@
 use crate::binxml::tokens::read_template_definition;
 use crate::err::DeserializationResult;
+use crate::evtx_parser::EVTX_CHUNK_SIZE;
 
 use crate::AnsiCodec;
 use crate::ChunkOffset;
@@ -34,7 +35,15 @@ impl<'chunk> TemplateCache<'chunk> {
 
             loop {
                 let table_offset = cursor_ref.position() as ChunkOffset;
-                let definition = read_template_definition(cursor_ref, None, ansi_codec)?;
+                // A short final chunk can end inside this chain. Other buckets may still
+                // contain complete definitions needed by the surviving records.
+                let definition = match read_template_definition(cursor_ref, None, ansi_codec) {
+                    Err(err) if data.len() < EVTX_CHUNK_SIZE => {
+                        trace!("Incomplete template chain at {table_offset}: {err}");
+                        break;
+                    }
+                    entry => entry?,
+                };
                 let next_template_offset = definition.header.next_template_offset;
 
                 cache.insert(table_offset, definition);

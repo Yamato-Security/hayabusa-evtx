@@ -11,6 +11,7 @@ use std::{
 };
 
 use crate::binxml::deserializer::BinXmlDeserializer;
+use crate::evtx_parser::EVTX_CHUNK_SIZE;
 use crate::string_cache::StringCache;
 use crate::template_cache::TemplateCache;
 use crate::{ParserSettings, checksum_ieee};
@@ -21,7 +22,7 @@ use std::sync::Arc;
 use memchr::memmem;
 use std::collections::{HashSet, VecDeque};
 
-const EVTX_CHUNK_HEADER_SIZE: usize = 512;
+pub(crate) const EVTX_CHUNK_HEADER_SIZE: usize = 512;
 const EVTX_RECORD_SIGNATURE: &[u8] = b"\x2a\x2a\x00\x00";
 const RECORD_HEADER_SIZE: usize = 24;
 const RECORD_TRAILER_SIZE: usize = 4;
@@ -389,6 +390,25 @@ impl IterChunkRecords<'_> {
             .map(|start| start as u64)
     }
 
+    /// Whether the end of the file cut this chunk off inside its records, before `end`.
+    /// Empty-page recovery has no allocated record area to be cut off.
+    fn cut_off_before(&self, end: usize) -> bool {
+        let len = self.chunk.data.len();
+        self.offset_array.is_none()
+            && len < EVTX_CHUNK_SIZE
+            && end > len
+            && (len as u64) < u64::from(self.chunk.header.free_space_offset)
+    }
+
+    /// The end of the file cuts off the record at `start` and any after it. Report it once.
+    fn truncated(&mut self, start: usize) -> EvtxError {
+        self.exhausted = true;
+        EvtxError::TruncatedChunk {
+            length: self.chunk.data.len() as u64,
+            offset: start as u64,
+        }
+    }
+
     fn skip_damaged_record(&mut self) {
         if self.offset_array.is_some() {
             return;
@@ -443,12 +463,25 @@ impl<'a> IterChunkRecords<'a> {
                 self.offset_from_chunk_start = value as u64;
                 allocation = self.recovery_type.clone();
             }
-        } else if self.exhausted
-            || !self
-                .chunk
-                .header
-                .has_record_at(self.offset_from_chunk_start, self.chunk.data.len())
+        } else if self.exhausted {
+            return None;
+        } else if !self
+            .chunk
+            .header
+            .has_record_at(self.offset_from_chunk_start, self.chunk.data.len())
         {
+            // The header says that a record starts where the end of the file cut the chunk off.
+            let start = self.offset_from_chunk_start as usize;
+            if self.offset_array.is_none()
+                && self.chunk.data.len() < EVTX_CHUNK_SIZE
+                && start >= self.chunk.data.len()
+                && self
+                    .chunk
+                    .header
+                    .has_record_at(self.offset_from_chunk_start, EVTX_CHUNK_SIZE)
+            {
+                return Some(Err(self.truncated(start)));
+            }
             return None;
         }
 
@@ -458,6 +491,9 @@ impl<'a> IterChunkRecords<'a> {
 
         let record_header = match EvtxRecordHeader::from_reader(&mut cursor) {
             Ok(record_header) => record_header,
+            Err(_) if self.cut_off_before(start + RECORD_HEADER_SIZE) => {
+                return Some(Err(self.truncated(start)));
+            }
             Err(err) => {
                 self.skip_damaged_record();
                 return Some(Err(EvtxError::DeserializationError(err)));
@@ -480,6 +516,14 @@ impl<'a> IterChunkRecords<'a> {
             source: Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, reason).into()),
         };
         let size = record_header.data_size as usize;
+        // A size past the cut can also be a damaged size field. Then a record follows.
+        if binxml_data_size > 4
+            && size > remaining.len()
+            && self.cut_off_before(start.saturating_add(size))
+            && self.next_record_before(self.record_limit()).is_none()
+        {
+            return Some(Err(self.truncated(start)));
+        }
         if binxml_data_size <= 4 || size > remaining.len() {
             self.skip_damaged_record();
             return Some(Err(invalid_record(

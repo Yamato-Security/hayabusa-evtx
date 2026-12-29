@@ -1,16 +1,14 @@
 use crate::err::{ChunkError, EvtxError, InputError, Result};
 
-use crate::evtx_chunk::EvtxChunkData;
+use crate::evtx_chunk::{EVTX_CHUNK_HEADER_SIZE, EvtxChunkData};
 use crate::evtx_file_header::EvtxFileHeader;
 use crate::evtx_record::SerializedEvtxRecord;
 #[cfg(feature = "multithreading")]
 use rayon::prelude::*;
 
 use log::trace;
-#[cfg(not(feature = "multithreading"))]
-use log::warn;
 
-use log::{debug, info};
+use log::{debug, info, warn};
 use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
@@ -335,8 +333,10 @@ impl<T: ReadSeek> EvtxParser<T> {
 
     /// Allocate a new chunk from the given data, at the offset expected by `chunk_number`.
     /// If the read chunk contains valid data, an `Ok(Some(EvtxChunkData))` will be returned.
+    /// That includes a last chunk that the end of the file cuts off, as long as its header is
+    /// whole. Its data is then shorter than a chunk, and the records that fit are read.
     /// If the read chunk contains invalid data (bad magic, bad checksum when `validate_checksum` is set to true),
-    /// of if not enough data can be read (e.g. because we reached EOF), an `Err` is returned.
+    /// or if the file ends before the end of the chunk header, an `Err` is returned.
     /// If the read chunk is empty, `Ok(None)` will be returned.
     fn allocate_chunk(
         data: &mut T,
@@ -344,13 +344,18 @@ impl<T: ReadSeek> EvtxParser<T> {
         validate_checksum: bool,
     ) -> Result<Option<EvtxChunkData>> {
         let mut chunk_data = Vec::with_capacity(EVTX_CHUNK_SIZE);
-        let chunk_offset = EVTX_FILE_HEADER_SIZE + chunk_number as usize * EVTX_CHUNK_SIZE;
+        // Keep the seek in u64 even on 32-bit Windows, where the last chunk may
+        // start beyond the 4 GiB boundary.
+        let chunk_offset = chunk_number
+            .checked_mul(EVTX_CHUNK_SIZE as u64)
+            .and_then(|n| n.checked_add(EVTX_FILE_HEADER_SIZE as u64))
+            .ok_or_else(|| EvtxError::calculation_error("EVTX chunk offset overflow".into()))?;
 
         trace!(
             "Offset `0x{chunk_offset:08x} ({chunk_offset})` - Reading chunk number `{chunk_number}`"
         );
 
-        data.seek(SeekFrom::Start(chunk_offset as u64))
+        data.seek(SeekFrom::Start(chunk_offset))
             .map_err(|e| EvtxError::FailedToParseChunk {
                 chunk_id: chunk_number,
                 source: Box::new(ChunkError::FailedToSeekToChunk(e)),
@@ -359,15 +364,31 @@ impl<T: ReadSeek> EvtxParser<T> {
         let amount_read = data
             .take(EVTX_CHUNK_SIZE as u64)
             .read_to_end(&mut chunk_data)
-            .map_err(|_| EvtxError::incomplete_chunk(chunk_number))?;
+            .map_err(|e| EvtxError::FailedToParseChunk {
+                chunk_id: chunk_number,
+                source: Box::new(ChunkError::FailedToReadChunk(e)),
+            })?;
 
-        if amount_read != EVTX_CHUNK_SIZE {
+        if amount_read < EVTX_CHUNK_HEADER_SIZE {
+            if chunk_data.starts_with(b"ElfChnk\0") {
+                return Err(EvtxError::TruncatedChunkHeader {
+                    chunk_id: chunk_number,
+                    length: amount_read,
+                });
+            }
             return Err(EvtxError::incomplete_chunk(chunk_number));
         }
 
         // There might be empty chunks in the middle of a dirty file.
         if chunk_data.iter().all(|x| *x == 0) {
             return Ok(None);
+        }
+
+        if amount_read < EVTX_CHUNK_SIZE {
+            warn!(
+                "Chunk {chunk_number} is cut off by the end of the file after {amount_read} of \
+                 its {EVTX_CHUNK_SIZE} bytes; reading the records that fit"
+            );
         }
 
         EvtxChunkData::new(chunk_data, validate_checksum)
@@ -392,9 +413,19 @@ impl<T: ReadSeek> EvtxParser<T> {
                 self.config.validate_checksums,
             ) {
                 Err(err) => {
-                    // We try to read past the `chunk_count` to allow for dirty files.
-                    // But if we failed, it means we really are at the end of the file.
-                    if chunk_number >= self.calculated_chunk_count {
+                    // Past the last whole chunk is a chunk that the end of the file cuts off,
+                    // which is read like the others, or the end of the file, or bytes that
+                    // aren't a chunk.
+                    let not_a_chunk = matches!(
+                        &err,
+                        EvtxError::FailedToParseChunk { source, .. } if matches!(
+                            **source,
+                            ChunkError::IncompleteChunk | ChunkError::FailedToParseChunkHeader(_)
+                        )
+                    );
+                    let whole_chunks = self.calculated_chunk_count;
+                    if chunk_number > whole_chunks || (chunk_number == whole_chunks && not_a_chunk)
+                    {
                         return None;
                     } else {
                         return Some((Err(err), chunk_number));
@@ -720,6 +751,174 @@ mod tests {
         }
 
         assert_eq!(record_ids.len(), 1000);
+    }
+
+    /// `security.evtx` cut off `left` bytes into its last chunk with records (its 26th, which
+    /// holds records 2202 to 2261 and its free space from offset 46472): the IDs of the records
+    /// read, and the errors.
+    fn records_of_cut_off_log(left: usize, settings: ParserSettings) -> (Vec<u64>, Vec<EvtxError>) {
+        let evtx_file = include_bytes!("../samples/security.evtx");
+        let end = EVTX_FILE_HEADER_SIZE + 25 * EVTX_CHUNK_SIZE + left;
+        let mut parser = EvtxParser::from_buffer(evtx_file[..end].to_vec())
+            .unwrap()
+            .with_configuration(settings);
+        let (mut ids, mut errors) = (Vec::new(), Vec::new());
+        for record in parser.records() {
+            match record {
+                Ok(record) => ids.push(record.event_record_id),
+                Err(error) => errors.push(error),
+            }
+        }
+        (ids, errors)
+    }
+
+    #[test]
+    fn last_chunk_cut_off_in_its_free_space_is_read() {
+        ensure_env_logger_initialized();
+        for left in [46472, EVTX_CHUNK_SIZE - 1000] {
+            for settings in [
+                ParserSettings::new(),
+                // What is left holds all that the chunk's CRC32s cover.
+                ParserSettings::new().validate_checksums(true),
+                ParserSettings::new().parse_empty_chunks(true),
+                ParserSettings::new().num_threads(1),
+            ] {
+                let (ids, errors) = records_of_cut_off_log(left, settings);
+                assert!(errors.is_empty(), "{left}: {errors:?}");
+                assert_eq!(ids, (1..=2261).collect::<Vec<_>>(), "{left}");
+            }
+        }
+    }
+
+    #[test]
+    fn last_chunk_cut_off_in_its_records_is_read_up_to_the_cut() {
+        ensure_env_logger_initialized();
+        // The chunk's string table links to 3 strings, and its template table to a template,
+        // that the end of the file cuts off. Records 2223 and 2231 start at 19264 and 24976.
+        for (left, last, offset) in [(20_000, 2222, 19264), (25_536, 2230, 24976)] {
+            for settings in [ParserSettings::new(), ParserSettings::new().num_threads(1)] {
+                let (ids, errors) = records_of_cut_off_log(left, settings);
+                assert_eq!(ids, (1..=last).collect::<Vec<_>>(), "{left}");
+                let [EvtxError::TruncatedChunk { length, offset: at }] = &errors[..] else {
+                    panic!("{left}: {errors:?}")
+                };
+                assert_eq!((*length, *at), (left as u64, offset));
+            }
+        }
+
+        // The records' CRC32 covers bytes that are gone.
+        let settings = ParserSettings::new().validate_checksums(true);
+        let (ids, errors) = records_of_cut_off_log(25_536, settings);
+        assert_eq!(ids, (1..=2201).collect::<Vec<_>>());
+        assert!(
+            matches!(
+                &errors[..],
+                [EvtxError::FailedToParseChunk { chunk_id: 25, source }]
+                    if matches!(**source, ChunkError::InvalidChunkChecksum { .. })
+            ),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn last_chunk_cut_off_between_two_records_or_in_a_record_header_reports_the_loss() {
+        ensure_env_logger_initialized();
+        // Record 2232 starts at 25656.
+        for left in [25_656, 25_656 + 10] {
+            let (ids, errors) = records_of_cut_off_log(left, ParserSettings::new());
+            assert_eq!(ids, (1..=2231).collect::<Vec<_>>(), "{left}");
+            let [EvtxError::TruncatedChunk { length, offset }] = &errors[..] else {
+                panic!("{left}: {errors:?}")
+            };
+            assert_eq!((*length, *offset), (left as u64, 25_656));
+            // Hayabusa writes the message to its error log.
+            assert_eq!(
+                errors[0].to_string(),
+                format!(
+                    "The file ends {left} bytes into its last chunk, so the records from chunk \
+                     offset 25656 on are missing"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn last_chunk_cut_off_in_a_recognizable_header_reports_the_loss() {
+        for left in [8, 511] {
+            let (ids, errors) = records_of_cut_off_log(left, ParserSettings::new());
+            assert!(matches!(errors.as_slice(),
+                [EvtxError::TruncatedChunkHeader {chunk_id: 25, length}] if *length == left));
+            assert_eq!(ids, (1..=2201).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn last_bytes_without_a_chunk_signature_are_ignored() {
+        for left in [1, 7] {
+            let (ids, errors) = records_of_cut_off_log(left, ParserSettings::new());
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(ids, (1..=2201).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn a_chunk_beyond_four_gib_does_not_wrap_to_the_first_chunk() {
+        let mut reader = Cursor::new(include_bytes!("../samples/security.evtx").as_slice());
+        let result = EvtxParser::allocate_chunk(&mut reader, 65536, false);
+        assert!(matches!(
+            result,
+            Err(EvtxError::FailedToParseChunk {
+                chunk_id: 65536,
+                ..
+            })
+        ));
+        assert_eq!(
+            reader.position(),
+            (1u64 << 32) + EVTX_FILE_HEADER_SIZE as u64
+        );
+    }
+
+    #[test]
+    fn read_error_in_short_chunk_is_not_treated_as_eof() {
+        struct FailingReader(Cursor<Vec<u8>>);
+        impl Read for FailingReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0.position() >= EVTX_FILE_HEADER_SIZE as u64 {
+                    return Err(io::Error::other("read failed"));
+                }
+                self.0.read(buf)
+            }
+        }
+        impl Seek for FailingReader {
+            fn seek(&mut self, offset: SeekFrom) -> io::Result<u64> {
+                self.0.seek(offset)
+            }
+        }
+        let data = include_bytes!("../samples/security.evtx");
+        let reader = FailingReader(Cursor::new(data[..EVTX_FILE_HEADER_SIZE + 1000].to_vec()));
+        let mut parser = EvtxParser::from_read_seek(reader).unwrap();
+        let mut records = parser.records();
+        assert!(
+            matches!(records.next(), Some(Err(EvtxError::FailedToParseChunk {
+            chunk_id: 0, source,
+        })) if matches!(*source, ChunkError::FailedToReadChunk(_)))
+        );
+        assert!(records.next().is_none());
+    }
+
+    #[test]
+    fn zeroes_after_the_last_whole_chunk_are_not_a_chunk() {
+        ensure_env_logger_initialized();
+        let evtx_file = include_bytes!("../samples/security.evtx");
+        let end = EVTX_FILE_HEADER_SIZE + 26 * EVTX_CHUNK_SIZE;
+        for extra in [100, 4096] {
+            let mut data = evtx_file[..end].to_vec();
+            data.resize(end + extra, 0);
+            let mut parser = EvtxParser::from_buffer(data).unwrap();
+            let records: Vec<_> = parser.records().collect();
+            assert!(records.iter().all(Result::is_ok), "{extra}");
+            assert_eq!(records.len(), 2261);
+        }
     }
 
     #[test]

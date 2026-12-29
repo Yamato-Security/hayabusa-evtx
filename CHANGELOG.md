@@ -2,6 +2,9 @@
 
 ## [0.11.0 - 2026-12-29]
 
+- Read the records in a last chunk that the end of the file cuts off, for example after an interrupted copy. They were dropped without an error. The records that fit are now read, and the records that the cut removes are reported once as `EvtxError::TruncatedChunk`. A cut in the chunk's free space loses no records and reports no error. A recognizable but incomplete chunk header is reported separately. Padding after the last whole chunk is ignored. [Hayabusa #2019](https://github.com/Yamato-Security/hayabusa/issues/2019)
+- Stop at a string or template table offset that has already been read, so a cyclic `next_string` or `next_template_offset` chain in a corrupt chunk no longer hangs the parser at 100% CPU. (#110) (@h4sec)
+- Limit nested BinXML fragments (`BinXmlType` values, including sized template substitutions) to 32 levels. A crafted record that nests them thousands of levels deep now returns an error instead of crashing the process with a stack overflow. (#111) (@h4sec)
 - **Breaking:** `parse_empty_chunks(true)` (`evtx_dump --parse-empty-chunks`) now also recovers records from the slack after a chunk's free-space offset, such as older records left behind when Windows reuses a chunk buffer. They are marked with the new `RecordAllocation::Slack` variant (`SlackRecovery`), so callers that flag recovered records should treat both `EmptyPage` and `Slack` as recovered. A candidate needs a matching size and trailer, a plausible BinXML start, a template reference that still matches its definition and a readable channel and event ID. Exact copies of allocated records are skipped. (#108) (@HeyAvijitRoy)
 
 ## [0.10.2 - 2026-12-24]

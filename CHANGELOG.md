@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.11.0 - 2026-12-29]
+
+- Stop at a string or template table offset that has already been read, so a cyclic `next_string` or `next_template_offset` chain in a corrupt chunk no longer hangs the parser at 100% CPU. (#110) (@h4sec)
+
 ## [0.10.2 - 2026-12-24]
 
 - Keep 100 ns precision in record header timestamps and expose the original binary `SystemTime` alongside JSON data through `EvtxRecord::into_json_value_with_event_time()`. Serialized event fields keep their existing format.

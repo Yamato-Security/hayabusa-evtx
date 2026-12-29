@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.11.0 - 2026-12-29]
+
+- Limit nested BinXML fragments (`BinXmlType` values, including sized template substitutions) to 32 levels. A crafted record that nests them thousands of levels deep now returns an error instead of crashing the process with a stack overflow. (#111) (@h4sec)
+
 ## [0.10.2 - 2026-12-24]
 
 - Keep 100 ns precision in record header timestamps and expose the original binary `SystemTime` alongside JSON data through `EvtxRecord::into_json_value_with_event_time()`. Serialized event fields keep their existing format.

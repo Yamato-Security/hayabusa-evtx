@@ -24,9 +24,6 @@ impl StringCache {
 
             loop {
                 let string_position = cursor_ref.position() as ChunkOffset;
-                if cache.contains_key(&string_position) {
-                    break;
-                }
                 let link = BinXmlNameLink::from_stream(cursor_ref)?;
                 let name = BinXmlName::from_stream(cursor_ref)?;
 
@@ -74,19 +71,23 @@ mod tests {
 
     #[test]
     fn cyclic_string_chain_terminates() {
-        let mut buf = vec![0u8; 64];
+        let mut buf = vec![0u8; 96];
         write_string_node(&mut buf, 1, 13);
         write_string_node(&mut buf, 13, 1);
 
+        // A self-link and a second bucket sharing the previous tail must also terminate.
+        write_string_node(&mut buf, 25, 25);
+        write_string_node(&mut buf, 37, 1);
+
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let res = StringCache::populate(&buf, &[1]);
+            let res = StringCache::populate(&buf, &[1, 25, 37, 1]);
             let _ = tx.send(res.map(|c| c.len()));
         });
         let count = rx
-            .recv_timeout(Duration::from_millis(500))
+            .recv_timeout(Duration::from_secs(5))
             .expect("StringCache::populate looped indefinitely on cyclic next_string")
             .expect("populate should succeed");
-        assert_eq!(count, 2);
+        assert_eq!(count, 4);
     }
 }

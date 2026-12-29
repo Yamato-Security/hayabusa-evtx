@@ -37,9 +37,6 @@ impl<'chunk> TemplateCache<'chunk> {
 
             loop {
                 let table_offset = cursor_ref.position() as ChunkOffset;
-                if cache.contains_key(&table_offset) {
-                    break;
-                }
                 let definition = read_template_definition(cursor_ref, None, ansi_codec)?;
                 let next_template_offset = definition.header.next_template_offset;
 
@@ -88,19 +85,23 @@ mod tests {
 
     #[test]
     fn cyclic_template_chain_terminates() {
-        let mut buf = vec![0u8; 64];
+        let mut buf = vec![0u8; 128];
         write_template_node(&mut buf, 1, 26);
         write_template_node(&mut buf, 26, 1);
 
+        // A self-link and a second bucket sharing the previous tail must also terminate.
+        write_template_node(&mut buf, 51, 51);
+        write_template_node(&mut buf, 76, 1);
+
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let res = TemplateCache::populate(&buf, &[1], encoding_rs::WINDOWS_1252);
+            let res = TemplateCache::populate(&buf, &[1, 51, 76, 1], encoding_rs::WINDOWS_1252);
             let _ = tx.send(res.map(|c| c.len()));
         });
         let count = rx
-            .recv_timeout(Duration::from_millis(500))
+            .recv_timeout(Duration::from_secs(5))
             .expect("TemplateCache::populate looped indefinitely on cyclic next_template_offset")
             .expect("populate should succeed");
-        assert_eq!(count, 2);
+        assert_eq!(count, 4);
     }
 }

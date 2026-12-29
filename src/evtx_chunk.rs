@@ -60,6 +60,74 @@ pub struct EvtxChunkHeader {
     template_offsets: Vec<u32>,
 }
 
+impl EvtxChunkHeader {
+    fn empty_page(&self) -> bool {
+        self.first_event_record_number == 1
+            && self.first_event_record_id == u64::MAX
+            && self.last_event_record_number == u64::MAX
+            && self.last_event_record_id == u64::MAX
+    }
+
+    fn in_use_end(&self, len: usize) -> Option<usize> {
+        let free = self.free_space_offset as usize;
+        let last = self.last_event_record_data_offset as usize;
+        (!self.empty_page() && free > EVTX_CHUNK_HEADER_SIZE && free <= len && last < free)
+            .then_some(free)
+    }
+
+    pub(crate) fn slack_candidates(&self, bytes: &[u8]) -> VecDeque<usize> {
+        let Some(free) = self.in_use_end(bytes.len()) else {
+            return VecDeque::new();
+        };
+        memmem::find_iter(&bytes[free..], EVTX_RECORD_SIGNATURE)
+            .map(|i| free + i)
+            .filter(|&i| IterChunkRecords::candidate_record(&bytes[i..]).is_some())
+            .collect()
+    }
+}
+
+/// Windows can reuse the start of a chunk buffer and write the old suffix
+/// unchanged. Keep the most recent allocated prefix at each offset, not a
+/// growing set of record IDs. All comparisons are against complete records.
+#[derive(Default)]
+pub(crate) struct SlackHistory {
+    bytes: Vec<u8>,
+    starts: Vec<bool>,
+}
+
+impl SlackHistory {
+    pub(crate) fn remember(&mut self, chunk: &EvtxChunkData) {
+        let Some(free) = chunk.header.in_use_end(chunk.data.len()) else {
+            return;
+        };
+        let last = chunk.header.last_event_record_data_offset as usize;
+        if self.bytes.len() < free {
+            self.bytes.resize(free, 0);
+            self.starts.resize(free, false);
+        }
+        self.bytes[..free].copy_from_slice(&chunk.data[..free]);
+        self.starts[..free].fill(false);
+        let mut offset = EVTX_CHUNK_HEADER_SIZE;
+        while offset <= last {
+            let rest = &chunk.data[offset..free];
+            if !rest.starts_with(EVTX_RECORD_SIGNATURE) {
+                break;
+            }
+            let Some(record) = IterChunkRecords::candidate_record(rest) else {
+                break;
+            };
+            self.starts[offset] = true;
+            offset += record.len();
+        }
+    }
+
+    pub(crate) fn contains(&self, data: &[u8], start: usize) -> bool {
+        self.starts.get(start) == Some(&true)
+            && IterChunkRecords::candidate_record(&data[start..])
+                .is_some_and(|bytes| self.bytes.get(start..start + bytes.len()) == Some(bytes))
+    }
+}
+
 /// A struct which owns all the data associated with a chunk.
 /// See EvtxChunk for more.
 pub struct EvtxChunkData {
@@ -196,47 +264,33 @@ impl<'chunk> EvtxChunk<'chunk> {
     }
 
     pub(crate) fn slack_start(&self) -> Option<usize> {
-        let free = self.header.free_space_offset as usize;
-        let last = self.header.last_event_record_data_offset as usize;
-        (self.settings.should_parse_empty_chunks()
-            && free > EVTX_CHUNK_HEADER_SIZE
-            && free < self.data.len()
-            && last < free)
-            .then_some(free)
+        if !self.settings.should_parse_empty_chunks() {
+            return None;
+        }
+        self.header
+            .in_use_end(self.data.len())
+            .filter(|&end| end < self.data.len())
     }
 
-    /// Return an iterator of records from the chunk.
-    /// See `IterChunkRecords` for a more detailed explanation regarding the lifetime scopes of the
-    /// resulting records.
+    /// Iterate one chunk. Only a parser with access to other chunks can
+    /// filter their copies in slack.
     pub fn iter(&mut self) -> IterChunkRecords<'_> {
+        let slack = if self.settings.should_parse_empty_chunks() {
+            self.header.slack_candidates(self.data)
+        } else {
+            VecDeque::new()
+        };
+        self.iter_with_slack(slack)
+    }
+
+    pub(crate) fn iter_with_slack(&mut self, slack: VecDeque<usize>) -> IterChunkRecords<'_> {
         let mut offset_array: Option<VecDeque<usize>> = None;
-        // Queue plausible slack offsets separately. They are only visited after the
-        // allocated walk, and chunks without candidates need no deduplication work.
-        let mut slack = VecDeque::new();
         let recovery_type = RecordAllocation::EmptyPage;
-
-        if self.settings.should_parse_empty_chunks() {
-            // If the page is empty, we want to search for possible record signatures
-            if self.header.first_event_record_number == 1
-                && self.header.first_event_record_id == 0xffffffffffffffff
-                && self.header.last_event_record_number == 0xffffffffffffffff
-                && self.header.last_event_record_id == 0xffffffffffffffff
-            {
-                // We know that this page is empty, so lets see if we can recover records
-                let found_signatures: VecDeque<usize> =
-                    memmem::find_iter(self.data, EVTX_RECORD_SIGNATURE).collect();
-
-                // If signatures were found, add them to the offset array
-                if !found_signatures.is_empty() {
-                    offset_array = Some(found_signatures);
-                }
-            } else if let Some(free) = self.slack_start() {
-                for position in memmem::find_iter(&self.data[free..], EVTX_RECORD_SIGNATURE) {
-                    let start = free + position;
-                    if IterChunkRecords::candidate_record(&self.data[start..]).is_some() {
-                        slack.push_back(start);
-                    }
-                }
+        if self.settings.should_parse_empty_chunks() && self.header.empty_page() {
+            let found_signatures: VecDeque<usize> =
+                memmem::find_iter(self.data, EVTX_RECORD_SIGNATURE).collect();
+            if !found_signatures.is_empty() {
+                offset_array = Some(found_signatures);
             }
         }
 

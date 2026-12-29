@@ -505,3 +505,62 @@ fn slack_requires_readable_event_id_and_channel_names() {
         assert_eq!(recovered_ids(data), (1..=50).collect::<Vec<_>>(), "{field}");
     }
 }
+
+#[test]
+fn reused_chunk_buffers_do_not_duplicate_allocated_records_across_chunks() {
+    let full = sample();
+    let short = sample_with_damaged_chunk(shorten_first_chunk);
+    let end = CHUNK_START + CHUNK_SIZE;
+    for (first, second) in [(&full, &short), (&short, &full)] {
+        let mut data = first[..end].to_vec();
+        data.extend_from_slice(&second[CHUNK_START..end]);
+        for threads in [1, 4] {
+            let mut parser = EvtxParser::from_buffer(data.clone())
+                .unwrap()
+                .with_configuration(
+                    ParserSettings::default()
+                        .num_threads(threads)
+                        .parse_empty_chunks(true),
+                );
+            let records = parser
+                .records_json_value()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(records.len(), 91 + 50);
+            assert!(
+                records
+                    .iter()
+                    .all(|r| r.allocation == RecordAllocation::Allocated)
+            );
+        }
+    }
+}
+
+#[test]
+fn earlier_copies_cannot_hide_distinct_slack_or_leak_across_passes() {
+    let end = CHUNK_START + CHUNK_SIZE;
+    let mut data = sample()[..end].to_vec();
+    // Some bytes can survive several chunk writes.
+    let short = sample_with_damaged_chunk(shorten_first_chunk);
+    data.extend_from_slice(&short[CHUNK_START..end]);
+    let changed = sample_with_damaged_chunk(|chunk, offsets| {
+        shorten_first_chunk(chunk, offsets);
+        // Same position, size and ID, but a different record timestamp.
+        chunk[offsets[59] + 16] ^= 1;
+    });
+    data.extend_from_slice(&changed[CHUNK_START..end]);
+    let mut parser = EvtxParser::from_buffer(data).unwrap().with_configuration(
+        ParserSettings::default()
+            .num_threads(1)
+            .parse_empty_chunks(true),
+    );
+    for _ in 0..2 {
+        let recovered: Vec<_> = parser
+            .records()
+            .map(Result::unwrap)
+            .filter(|row| row.allocation == RecordAllocation::Slack)
+            .map(|row| row.event_record_id)
+            .collect();
+        assert_eq!(recovered, [60]);
+    }
+}

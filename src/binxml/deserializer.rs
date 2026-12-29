@@ -1,9 +1,9 @@
-use crate::err::{DeserializationError, DeserializationResult as Result};
+use crate::err::{DeserializationError, DeserializationResult as Result, WrappedIoError};
 
 use byteorder::ReadBytesExt;
 
 use log::trace;
-use std::io::{Seek, SeekFrom};
+use std::io::{self, Seek, SeekFrom};
 
 use crate::binxml::tokens::{
     read_open_start_element, read_processing_instruction_data, read_processing_instruction_target,
@@ -13,7 +13,7 @@ use crate::binxml::value_variant::BinXmlValue;
 use crate::{
     binxml::tokens::{
         read_attribute, read_entity_ref, read_fragment_header, read_substitution_descriptor,
-        read_template,
+        read_template_with_depth,
     },
     model::{deserialized::*, raw::*},
 };
@@ -23,6 +23,8 @@ use crate::evtx_chunk::EvtxChunk;
 
 use std::io::Cursor;
 
+pub(crate) const MAX_BINXML_DEPTH: usize = 32;
+
 pub struct IterTokens<'a> {
     cursor: Cursor<&'a [u8]>,
     chunk: Option<&'a EvtxChunk<'a>>,
@@ -31,6 +33,7 @@ pub struct IterTokens<'a> {
     eof: bool,
     is_inside_substitution: bool,
     ansi_codec: AnsiCodec,
+    depth: usize,
 }
 
 pub struct BinXmlDeserializer<'a> {
@@ -67,6 +70,36 @@ impl<'a> BinXmlDeserializer<'a> {
         is_inside_substitution: bool,
         ansi_codec: AnsiCodec,
     ) -> Result<Vec<BinXMLDeserializedTokens<'a>>> {
+        Self::read_binxml_fragment_with_depth(
+            cursor,
+            chunk,
+            data_size,
+            is_inside_substitution,
+            ansi_codec,
+            0,
+        )
+    }
+
+    pub(crate) fn read_binxml_fragment_with_depth(
+        cursor: &mut Cursor<&'a [u8]>,
+        chunk: Option<&'a EvtxChunk<'a>>,
+        data_size: Option<u32>,
+        is_inside_substitution: bool,
+        ansi_codec: AnsiCodec,
+        depth: usize,
+    ) -> Result<Vec<BinXMLDeserializedTokens<'a>>> {
+        if depth > MAX_BINXML_DEPTH {
+            return Err(WrappedIoError::io_error_with_message(
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "BinXML nesting depth exceeded maximum",
+                ),
+                "BinXML fragment",
+                cursor,
+            )
+            .into());
+        }
+
         let offset = cursor.position();
 
         let de = BinXmlDeserializer::init(
@@ -78,7 +111,7 @@ impl<'a> BinXmlDeserializer<'a> {
         );
 
         let mut tokens = vec![];
-        let mut iterator = de.iter_tokens(data_size)?;
+        let mut iterator = de.iter_tokens_with_depth(data_size, depth)?;
 
         loop {
             let token = iterator.next();
@@ -97,6 +130,14 @@ impl<'a> BinXmlDeserializer<'a> {
 
     /// Reads `data_size` bytes of binary xml, or until EOF marker.
     pub fn iter_tokens(self, data_size: Option<u32>) -> Result<IterTokens<'a>> {
+        self.iter_tokens_with_depth(data_size, 0)
+    }
+
+    fn iter_tokens_with_depth(
+        self,
+        data_size: Option<u32>,
+        depth: usize,
+    ) -> Result<IterTokens<'a>> {
         let mut cursor = Cursor::new(self.data);
         cursor.seek(SeekFrom::Start(self.offset))?;
 
@@ -108,6 +149,7 @@ impl<'a> BinXmlDeserializer<'a> {
             eof: false,
             is_inside_substitution: self.is_inside_substitution,
             ansi_codec: self.ansi_codec,
+            depth,
         })
     }
 }
@@ -146,7 +188,13 @@ impl<'a> IterTokens<'a> {
             BinXMLRawToken::CloseEmptyElement => Ok(BinXMLDeserializedTokens::CloseEmptyElement),
             BinXMLRawToken::CloseElement => Ok(BinXMLDeserializedTokens::CloseElement),
             BinXMLRawToken::Value => Ok(BinXMLDeserializedTokens::Value(
-                BinXmlValue::from_binxml_stream(cursor, self.chunk, None, self.ansi_codec)?,
+                BinXmlValue::from_binxml_stream_with_depth(
+                    cursor,
+                    self.chunk,
+                    None,
+                    self.ansi_codec,
+                    self.depth,
+                )?,
             )),
             BinXMLRawToken::Attribute(_token_information) => {
                 Ok(BinXMLDeserializedTokens::Attribute(read_attribute(cursor)?))
@@ -169,7 +217,7 @@ impl<'a> IterTokens<'a> {
                 read_processing_instruction_data(cursor)?,
             )),
             BinXMLRawToken::TemplateInstance => Ok(BinXMLDeserializedTokens::TemplateInstance(
-                read_template(cursor, self.chunk, self.ansi_codec)?,
+                read_template_with_depth(cursor, self.chunk, self.ansi_codec, self.depth)?,
             )),
             BinXMLRawToken::NormalSubstitution => Ok(BinXMLDeserializedTokens::Substitution(
                 read_substitution_descriptor(cursor, false)?,
@@ -313,5 +361,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_deeply_nested_binxml_values_return_error_instead_of_overflowing() {
+        let codec = ParserSettings::default().get_ansi_codec();
+        let make_nested = |levels: usize| {
+            let mut payload = Vec::with_capacity(levels * 2 + 1);
+            for _ in 0..levels {
+                payload.push(0x05); // BinXMLRawToken::Value
+                payload.push(0x21); // BinXmlValueType::BinXmlType
+            }
+            payload.resize(payload.len() + levels + 1, 0x00); // EndOfStream for each fragment
+            payload
+        };
+
+        // At the maximum allowed nesting depth, parsing still succeeds.
+        let ok_payload = make_nested(super::MAX_BINXML_DEPTH);
+        let mut ok_cursor = std::io::Cursor::new(ok_payload.as_slice());
+        assert!(
+            super::BinXmlDeserializer::read_binxml_fragment(
+                &mut ok_cursor,
+                None,
+                None,
+                false,
+                codec,
+            )
+            .is_ok()
+        );
+
+        // One level past the limit returns an error cleanly.
+        let err_payload = make_nested(super::MAX_BINXML_DEPTH + 1);
+        let mut err_cursor = std::io::Cursor::new(err_payload.as_slice());
+        let err = super::BinXmlDeserializer::read_binxml_fragment(
+            &mut err_cursor,
+            None,
+            None,
+            false,
+            codec,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("BinXML nesting depth")
+                || format!("{err:?}").contains("nesting depth"),
+            "unexpected error: {err:?}"
+        );
+
+        // A 4000-level payload (8 KiB) previously aborted the process with stack overflow.
+        let huge_payload = make_nested(4000);
+        let mut huge_cursor = std::io::Cursor::new(huge_payload.as_slice());
+        assert!(
+            super::BinXmlDeserializer::read_binxml_fragment(
+                &mut huge_cursor,
+                None,
+                None,
+                false,
+                codec,
+            )
+            .is_err()
+        );
     }
 }

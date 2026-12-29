@@ -17,10 +17,16 @@ impl StringCache {
         let cursor_ref = cursor.borrow_mut();
 
         for &offset in offsets.iter().filter(|&&offset| offset > 0) {
+            if cache.contains_key(&offset) {
+                continue;
+            }
             try_seek!(cursor_ref, offset, "first xml string")?;
 
             loop {
                 let string_position = cursor_ref.position() as ChunkOffset;
+                if cache.contains_key(&string_position) {
+                    break;
+                }
                 let link = BinXmlNameLink::from_stream(cursor_ref)?;
                 let name = BinXmlName::from_stream(cursor_ref)?;
 
@@ -30,6 +36,10 @@ impl StringCache {
 
                 match link.next_string {
                     Some(offset) => {
+                        if cache.contains_key(&offset) {
+                            trace!("\tStopping cyclic or already-cached string chain at {offset}");
+                            break;
+                        }
                         try_seek!(cursor_ref, offset, "next xml string")?;
                     }
                     None => break,
@@ -46,5 +56,37 @@ impl StringCache {
 
     pub fn len(&self) -> usize {
         self.0.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn write_string_node(buf: &mut [u8], pos: usize, next: u32) {
+        buf[pos..pos + 4].copy_from_slice(&next.to_le_bytes());
+        buf[pos + 4..pos + 6].copy_from_slice(&0u16.to_le_bytes()); // hash
+        buf[pos + 6..pos + 8].copy_from_slice(&1u16.to_le_bytes()); // 1 UTF-16 char
+        buf[pos + 8..pos + 12].copy_from_slice(b"a\0\0\0");
+    }
+
+    #[test]
+    fn cyclic_string_chain_terminates() {
+        let mut buf = vec![0u8; 64];
+        write_string_node(&mut buf, 1, 13);
+        write_string_node(&mut buf, 13, 1);
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = StringCache::populate(&buf, &[1]);
+            let _ = tx.send(res.map(|c| c.len()));
+        });
+        let count = rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("StringCache::populate looped indefinitely on cyclic next_string")
+            .expect("populate should succeed");
+        assert_eq!(count, 2);
     }
 }

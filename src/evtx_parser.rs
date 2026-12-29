@@ -516,15 +516,19 @@ impl<T: ReadSeek> EvtxParser<T> {
                     // Compare raw bytes in file order before dispatching to
                     // workers. The result must be independent of batch size.
                     let mut slack = std::collections::VecDeque::new();
-                    if chunk_settings.should_parse_empty_chunks()
-                        && let Ok(data) = &chunk
-                    {
-                        slack = data.header.slack_candidates(&data.data);
-                        if chunks.current_chunk_number == 1 && !slack.is_empty() {
-                            chunks.parser.seed_slack_history(&mut history);
+                    if chunk_settings.should_parse_empty_chunks() {
+                        let data = chunk.as_ref().ok();
+                        let repeated_reset = history.is_repeated_reset(data);
+                        if let Some(data) = data {
+                            if !repeated_reset {
+                                slack = data.header.slack_candidates(&data.data);
+                                if chunks.current_chunk_number == 1 && !slack.is_empty() {
+                                    chunks.parser.seed_slack_history(&mut history);
+                                }
+                                slack.retain(|&start| !history.contains(&data.data, start));
+                            }
+                            history.remember(data);
                         }
-                        slack.retain(|&start| !history.contains(&data.data, start));
-                        history.remember(data);
                     }
                     chunk_of_chunks.push((chunk, slack));
                 };

@@ -614,7 +614,10 @@ fn check_reset_header_recovery(data: Vec<u8>, validate_checksums: bool) {
                     .validate_checksums(validate_checksums),
             );
         if !recover {
-            assert_eq!(parser.records_json_value().filter_map(Result::ok).count(), 0);
+            assert_eq!(
+                parser.records_json_value().filter_map(Result::ok).count(),
+                0
+            );
             continue;
         }
         let recovered: Vec<_> = parser
@@ -641,4 +644,75 @@ fn recovery_does_not_accept_arbitrary_invalid_chunk_magic() {
     let records: Vec<_> = parser.records_json_value().collect();
     assert_eq!(records.len(), 1);
     assert!(records[0].is_err());
+}
+
+#[test]
+fn adjacent_reset_chunks_with_identical_tables_and_records_are_recovered_once() {
+    let mut data = sample_with_damaged_chunk(|chunk, _| {
+        chunk[44..48].copy_from_slice(&512u32.to_le_bytes());
+        chunk[48..52].copy_from_slice(&512u32.to_le_bytes());
+    });
+    let end = CHUNK_START + CHUNK_SIZE;
+    data.truncate(end);
+    data.extend_from_within(CHUNK_START..end);
+    data[end..end + 128].fill(0);
+    fix_header_checksum(&mut data[end..]);
+
+    for threads in [1, 4] {
+        let mut parser = EvtxParser::from_buffer(data.clone())
+            .unwrap()
+            .with_configuration(
+                ParserSettings::default()
+                    .num_threads(threads)
+                    .parse_empty_chunks(true),
+            );
+        let records: Vec<_> = parser
+            .records_json_value()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            records
+                .iter()
+                .all(|record| record.allocation == RecordAllocation::Slack)
+        );
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record.event_record_id)
+                .collect::<Vec<_>>(),
+            (1..=91).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn cleared_header_without_a_readable_event_still_reports_invalid_magic() {
+    let end = CHUNK_START + CHUNK_SIZE;
+    let mut data = sample()[..end].to_vec();
+    data[CHUNK_START..].fill(0);
+    let frame = &mut data[CHUNK_START + 512..CHUNK_START + 552];
+    frame[..4].copy_from_slice(b"**\0\0");
+    frame[4..8].copy_from_slice(&40u32.to_le_bytes());
+    frame[8..16].copy_from_slice(&1u64.to_le_bytes());
+    frame[24..29].copy_from_slice(&[0xf, 1, 1, 0, 0xc]);
+    frame[36..40].copy_from_slice(&40u32.to_le_bytes());
+    fix_header_checksum(&mut data[CHUNK_START..]);
+
+    let mut parser = EvtxParser::from_buffer(data)
+        .unwrap()
+        .with_configuration(ParserSettings::default().parse_empty_chunks(true));
+    let mut records = parser.records_json_value();
+    use evtx::err::{ChunkError, DeserializationError, EvtxError};
+
+    assert!(matches!(
+        records.next(),
+        Some(Err(EvtxError::FailedToParseChunk { chunk_id: 0, source }))
+            if matches!(
+                *source,
+                ChunkError::FailedToParseChunkHeader(
+                    DeserializationError::InvalidEvtxChunkMagic { magic: [0, 0, 0, 0, 0, 0, 0, 0] }
+                )
+            )
+    ));
+    assert!(records.next().is_none());
 }

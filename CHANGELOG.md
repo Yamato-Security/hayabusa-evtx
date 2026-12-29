@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.11.0 - 2026-12-29]
+
+- **Breaking:** `parse_empty_chunks(true)` (`evtx_dump --parse-empty-chunks`) now also recovers records from the slack after a chunk's free-space offset, such as older records left behind when Windows reuses a chunk buffer. They are marked with the new `RecordAllocation::Slack` variant (`SlackRecovery`), so callers that flag recovered records should treat both `EmptyPage` and `Slack` as recovered. A candidate needs a matching size and trailer, a plausible BinXML start, a template reference that still matches its definition and a readable channel and event ID. Exact copies of allocated records are skipped. (#108) (@HeyAvijitRoy)
+
 ## [0.10.2 - 2026-12-24]
 
 - Keep 100 ns precision in record header timestamps and expose the original binary `SystemTime` alongside JSON data through `EvtxRecord::into_json_value_with_event_time()`. Serialized event fields keep their existing format.

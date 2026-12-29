@@ -284,6 +284,14 @@ pub enum EvtxError {
         "Invalid EVTX record data size, should be equals or greater than {expected}, found `{length}`"
     )]
     InvalidDataSize { length: u32, expected: u32 },
+
+    /// The file ends inside the last chunk, before the end of the records that its header
+    /// counts. `length` is how much of the chunk is left, and `offset` is where the first record
+    /// that is cut off starts, from the start of the chunk.
+    #[error(
+        "The file ends {length} bytes into its last chunk, so the records from chunk offset {offset} on are missing"
+    )]
+    TruncatedChunk { length: u64, offset: u64 },
 }
 
 impl EvtxError {

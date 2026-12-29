@@ -435,3 +435,32 @@ fn slack_skips_exact_allocated_copies_but_keeps_repeated_ids() {
     expected.push(3);
     assert_eq!(recovered_ids(data), expected);
 }
+
+#[test]
+fn invalid_slack_record_does_not_hide_the_next_intact_record() {
+    let data = sample_with_damaged_chunk(|chunk, offsets| {
+        shorten_first_chunk(chunk, offsets);
+        // This damaged candidate spans 88 through 90, including intact record 89.
+        // Its framing matches, but it has an invalid template substitution count.
+        let start = offsets[87];
+        let end = offsets[90];
+        let size = ((end - start) as u32).to_le_bytes();
+        chunk[start + 4..start + 8].copy_from_slice(&size);
+        chunk[end - 4..end].copy_from_slice(&size);
+        chunk[start + 38..start + 42].copy_from_slice(&u32::MAX.to_le_bytes());
+    });
+    let expected: Vec<_> = (1..=91).filter(|&id| id != 88 && id != 90).collect();
+    assert_eq!(recovered_ids(data), expected);
+}
+
+#[test]
+fn slack_returns_only_one_copy_of_identical_recovered_bytes() {
+    let data = sample_with_damaged_chunk(|chunk, offsets| {
+        shorten_first_chunk(chunk, offsets);
+        // Replace 90 with an exact copy of slack record 54.
+        assert_eq!(offsets[54] - offsets[53], offsets[90] - offsets[89]);
+        chunk.copy_within(offsets[53]..offsets[54], offsets[89]);
+    });
+    let expected: Vec<_> = (1..=91).filter(|&id| id != 90).collect();
+    assert_eq!(recovered_ids(data), expected);
+}

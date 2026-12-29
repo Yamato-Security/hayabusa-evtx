@@ -221,7 +221,9 @@ impl ParserSettings {
         self
     }
 
-    /// Recover records from empty chunks and the slack of in-use chunks.
+    /// Recover records from empty chunks, chunk slack and chunks with reset boundaries.
+    /// A fully cleared fixed chunk header can also be recovered when checksum
+    /// validation is disabled and the chunk body contains plausible records.
     ///
     /// For a complete recovery flag, treat both `RecordAllocation::EmptyPage`
     /// and `RecordAllocation::Slack` as recovered. Slack can contain stale
@@ -342,6 +344,7 @@ impl<T: ReadSeek> EvtxParser<T> {
         data: &mut T,
         chunk_number: u64,
         validate_checksum: bool,
+        recover: bool,
     ) -> Result<Option<EvtxChunkData>> {
         let mut chunk_data = Vec::with_capacity(EVTX_CHUNK_SIZE);
         // Keep the seek in u64 even on 32-bit Windows, where the last chunk may
@@ -391,7 +394,7 @@ impl<T: ReadSeek> EvtxParser<T> {
             );
         }
 
-        EvtxChunkData::new(chunk_data, validate_checksum)
+        EvtxChunkData::new_with_recovery(chunk_data, validate_checksum, recover)
             .map(Some)
             .map_err(|e| EvtxError::FailedToParseChunk {
                 chunk_id: chunk_number,
@@ -411,6 +414,7 @@ impl<T: ReadSeek> EvtxParser<T> {
                 &mut self.data,
                 chunk_number,
                 self.config.validate_checksums,
+                self.config.should_parse_empty_chunks(),
             ) {
                 Err(err) => {
                     // Past the last whole chunk is a chunk that the end of the file cuts off,
@@ -478,9 +482,12 @@ impl<T: ReadSeek> EvtxParser<T> {
             if idx > ((usize::MAX - EVTX_FILE_HEADER_SIZE) / EVTX_CHUNK_SIZE) as u64 {
                 break;
             }
-            if let Ok(Some(chunk)) =
-                Self::allocate_chunk(&mut self.data, idx, self.config.should_validate_checksums())
-            {
+            if let Ok(Some(chunk)) = Self::allocate_chunk(
+                &mut self.data,
+                idx,
+                self.config.should_validate_checksums(),
+                false,
+            ) {
                 history.remember(&chunk);
             }
         }
@@ -864,7 +871,7 @@ mod tests {
     #[test]
     fn a_chunk_beyond_four_gib_does_not_wrap_to_the_first_chunk() {
         let mut reader = Cursor::new(include_bytes!("../samples/security.evtx").as_slice());
-        let result = EvtxParser::allocate_chunk(&mut reader, 65536, false);
+        let result = EvtxParser::allocate_chunk(&mut reader, 65536, false, false);
         assert!(matches!(
             result,
             Err(EvtxError::FailedToParseChunk {

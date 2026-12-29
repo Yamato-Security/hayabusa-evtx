@@ -564,3 +564,81 @@ fn earlier_copies_cannot_hide_distinct_slack_or_leak_across_passes() {
         assert_eq!(recovered, [60]);
     }
 }
+
+#[test]
+fn recover_records_after_chunk_offsets_are_reset() {
+    let data = sample_with_damaged_chunk(|chunk, _| {
+        chunk[44..48].copy_from_slice(&512u32.to_le_bytes());
+        chunk[48..52].copy_from_slice(&512u32.to_le_bytes());
+    });
+    check_reset_header_recovery(data, true);
+}
+
+#[test]
+fn recover_records_after_fixed_chunk_header_is_cleared() {
+    let mut data = sample();
+    let chunk = &mut data[CHUNK_START..CHUNK_START + CHUNK_SIZE];
+    chunk[..128].fill(0);
+    fix_header_checksum(chunk);
+    check_reset_header_recovery(data.clone(), false);
+
+    // A caller requesting checksum validation must not get carved records
+    // from a chunk whose original checksum cannot be validated.
+    let mut parser = EvtxParser::from_buffer(data[..CHUNK_START + CHUNK_SIZE].to_vec())
+        .unwrap()
+        .with_configuration(
+            ParserSettings::default()
+                .parse_empty_chunks(true)
+                .validate_checksums(true),
+        );
+    let records: Vec<_> = parser.records_json_value().collect();
+    assert_eq!(records.len(), 1);
+    assert!(records[0].is_err());
+}
+
+fn check_reset_header_recovery(data: Vec<u8>, validate_checksums: bool) {
+    let mut original =
+        EvtxParser::from_buffer(sample()[..CHUNK_START + CHUNK_SIZE].to_vec()).unwrap();
+    let expected: Vec<_> = original
+        .records_json_value()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(expected.len(), 91);
+
+    for recover in [false, true] {
+        let mut parser = EvtxParser::from_buffer(data[..CHUNK_START + CHUNK_SIZE].to_vec())
+            .unwrap()
+            .with_configuration(
+                ParserSettings::default()
+                    .parse_empty_chunks(recover)
+                    .validate_checksums(validate_checksums),
+            );
+        if !recover {
+            assert_eq!(parser.records_json_value().filter_map(Result::ok).count(), 0);
+            continue;
+        }
+        let recovered: Vec<_> = parser
+            .records_json_value()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(recovered.len(), expected.len());
+        for (row, original) in recovered.iter().zip(&expected) {
+            assert_eq!(row.allocation, RecordAllocation::Slack);
+            assert_eq!(row.event_record_id, original.event_record_id);
+            assert_eq!(row.timestamp, original.timestamp);
+            assert_eq!(row.data, original.data);
+        }
+    }
+}
+
+#[test]
+fn recovery_does_not_accept_arbitrary_invalid_chunk_magic() {
+    let mut data = sample();
+    data[CHUNK_START..CHUNK_START + 8].copy_from_slice(b"BADMAGIC");
+    let mut parser = EvtxParser::from_buffer(data[..CHUNK_START + CHUNK_SIZE].to_vec())
+        .unwrap()
+        .with_configuration(ParserSettings::default().parse_empty_chunks(true));
+    let records: Vec<_> = parser.records_json_value().collect();
+    assert_eq!(records.len(), 1);
+    assert!(records[0].is_err());
+}

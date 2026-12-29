@@ -76,8 +76,29 @@ impl EvtxChunkHeader {
             .then_some(free)
     }
 
+    fn recovery_start(&self, len: usize) -> Option<usize> {
+        if self.empty_page() {
+            return None;
+        }
+        // Reset boundaries describe no allocated records. The name and template
+        // tables may still refer to intact records in the chunk body.
+        let reset_offsets = self.free_space_offset == EVTX_CHUNK_HEADER_SIZE as u32
+            && self.last_event_record_data_offset == EVTX_CHUNK_HEADER_SIZE as u32;
+        let cleared_header = self.first_event_record_number == 0
+            && self.last_event_record_number == 0
+            && self.first_event_record_id == 0
+            && self.last_event_record_id == 0
+            && self.header_size == 0
+            && self.free_space_offset == 0
+            && self.last_event_record_data_offset == 0;
+        if (reset_offsets || cleared_header) && len >= EVTX_CHUNK_HEADER_SIZE {
+            return Some(EVTX_CHUNK_HEADER_SIZE);
+        }
+        self.in_use_end(len)
+    }
+
     pub(crate) fn slack_candidates(&self, bytes: &[u8]) -> VecDeque<usize> {
-        let Some(free) = self.in_use_end(bytes.len()) else {
+        let Some(free) = self.recovery_start(bytes.len()) else {
             return VecDeque::new();
         };
         memmem::find_iter(&bytes[free..], EVTX_RECORD_SIGNATURE)
@@ -153,6 +174,31 @@ impl EvtxChunkData {
         }
 
         Ok(chunk)
+    }
+
+    // A cleared fixed header can leave the offset tables and chunk body intact.
+    // Do not relax magic or checksum validation for ordinary parsing.
+    pub(crate) fn new_with_recovery(
+        data: Vec<u8>,
+        validate_checksum: bool,
+        recover: bool,
+    ) -> EvtxChunkResult<Self> {
+        if recover
+            && !validate_checksum
+            && data.len() == EVTX_CHUNK_SIZE
+            && data[..124].iter().all(|&byte| byte == 0)
+        {
+            // Restore magic only in a temporary header, never in the evidence bytes.
+            let mut header_bytes = data[..EVTX_CHUNK_HEADER_SIZE].to_vec();
+            header_bytes[..8].copy_from_slice(b"ElfChnk\0");
+            let header = EvtxChunkHeader::from_reader(&mut Cursor::new(header_bytes.as_slice()))?;
+            if !header.slack_candidates(&data).is_empty() {
+                log::warn!("Recovering records from a chunk with a cleared fixed header");
+                return Ok(Self { header, data });
+            }
+        }
+
+        Self::new(data, validate_checksum)
     }
 
     /// Require that the settings live at least as long as &self.
@@ -269,7 +315,7 @@ impl<'chunk> EvtxChunk<'chunk> {
             return None;
         }
         self.header
-            .in_use_end(self.data.len())
+            .recovery_start(self.data.len())
             .filter(|&end| end < self.data.len())
     }
 
@@ -614,7 +660,12 @@ impl<'a> Iterator for IterChunkRecords<'a> {
             match self.next_record() {
                 None if !self.slack.is_empty() => {
                     self.recovery_type = RecordAllocation::Slack;
-                    self.offset_from_chunk_start = self.chunk.header.free_space_offset.into();
+                    self.offset_from_chunk_start = self
+                        .chunk
+                        .header
+                        .free_space_offset
+                        .max(EVTX_CHUNK_HEADER_SIZE as u32)
+                        .into();
                     self.offset_array = Some(std::mem::take(&mut self.slack));
                 }
                 Some(Err(error)) if self.recovery_type == RecordAllocation::Slack => {

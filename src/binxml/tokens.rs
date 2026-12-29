@@ -25,11 +25,31 @@ pub(crate) fn read_template_with_depth<'a>(
     ansi_codec: AnsiCodec,
     depth: usize,
 ) -> Result<BinXmlTemplateRef<'a>> {
-    trace!("TemplateInstance at {}", cursor.position());
+    let instance_offset = cursor.position();
+    trace!("TemplateInstance at {instance_offset}");
 
     let _ = try_read!(cursor, u8)?;
-    let _template_id = try_read!(cursor, u32)?;
+    let template_id = try_read!(cursor, u32)?;
     let template_definition_data_offset = try_read!(cursor, u32)?;
+
+    // After a chunk is reused, an old instance in slack can point to an entirely
+    // different template. Check the first DWORD of the template GUID, including
+    // for nested EventData instances. Leave allocated and empty-page reads alone.
+    if let Some(chunk) = chunk
+        && let Some(free) = chunk.slack_start()
+        && instance_offset >= free as u64
+        && chunk
+            .data
+            .get(template_definition_data_offset as usize..)
+            .and_then(|definition| definition.get(4..8))
+            != Some(&template_id.to_le_bytes())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stale template reference in EVTX slack",
+        )
+        .into());
+    }
 
     // Need to skip over the template data.
     if (cursor.position() as u32) == template_definition_data_offset {

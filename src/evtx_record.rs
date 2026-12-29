@@ -18,12 +18,14 @@ pub type RecordId = u64;
 pub enum RecordAllocation {
     Allocated,
     EmptyPage,
+    Slack,
 }
 impl std::fmt::Display for RecordAllocation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Allocated => write!(f, "Allocated"),
             Self::EmptyPage => write!(f, "EmptyPageRecovery"),
+            Self::Slack => write!(f, "SlackRecovery"),
         }
     }
 }

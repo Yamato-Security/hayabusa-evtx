@@ -221,6 +221,18 @@ impl ParserSettings {
         self
     }
 
+    /// Recover records from empty chunks and the slack of in-use chunks.
+    ///
+    /// For a complete recovery flag, treat both `RecordAllocation::EmptyPage`
+    /// and `RecordAllocation::Slack` as recovered. Slack can contain stale
+    /// templates. A readable channel and numeric event ID do not guarantee
+    /// that every payload field is intact.
+    ///
+    /// File-level iterators compare reused buffer positions against recent
+    /// allocated bytes. When the first chunk has candidates they also check
+    /// the file tail (one chunk, or up to 1 MiB when the log has wrapped).
+    /// This bounded check cannot catch arbitrary copies elsewhere in the file.
+    /// Iterating a single chunk only compares records in that chunk.
     pub fn parse_empty_chunks(mut self, parse_empty_chunks: bool) -> Self {
         self.parse_empty_chunks = parse_empty_chunks;
 
@@ -451,6 +463,29 @@ impl<T: ReadSeek> EvtxParser<T> {
             current_chunk_number: 0,
         }
     }
+    /// The first physical chunk may reuse the last buffer after log rotation.
+    /// Only probe when it contains candidates, and bound extra I/O to one
+    /// chunk for a linear file or a 1 MiB tail for a wrapped file. A failed
+    /// probe cannot suppress an event. Normal iteration reports read errors.
+    fn seed_slack_history(&mut self, history: &mut crate::evtx_chunk::SlackHistory) {
+        let count = self.calculated_chunk_count;
+        let lookback = if self.header.first_chunk_number > 0 {
+            16
+        } else {
+            1
+        };
+        for idx in count.saturating_sub(lookback).max(1)..count {
+            if idx > ((usize::MAX - EVTX_FILE_HEADER_SIZE) / EVTX_CHUNK_SIZE) as u64 {
+                break;
+            }
+            if let Ok(Some(chunk)) =
+                Self::allocate_chunk(&mut self.data, idx, self.config.should_validate_checksums())
+            {
+                history.remember(&chunk);
+            }
+        }
+    }
+
     /// Return an iterator over all the records.
     /// Records will be mapped `f`, which must produce owned data from the records.
     pub fn serialized_records<'a, U: Send>(
@@ -463,6 +498,7 @@ impl<T: ReadSeek> EvtxParser<T> {
 
         // `self` is mutably borrowed from here on.
         let mut chunks = self.chunks();
+        let mut history = crate::evtx_chunk::SlackHistory::default();
 
         let records_per_chunk = std::iter::from_fn(move || {
             // Allocate some chunks in advance, so they can be parsed in parallel.
@@ -470,7 +506,20 @@ impl<T: ReadSeek> EvtxParser<T> {
 
             for _ in 0..num_threads {
                 if let Some(chunk) = chunks.next() {
-                    chunk_of_chunks.push(chunk);
+                    // Compare raw bytes in file order before dispatching to
+                    // workers. The result must be independent of batch size.
+                    let mut slack = std::collections::VecDeque::new();
+                    if chunk_settings.should_parse_empty_chunks()
+                        && let Ok(data) = &chunk
+                    {
+                        slack = data.header.slack_candidates(&data.data);
+                        if chunks.current_chunk_number == 1 && !slack.is_empty() {
+                            chunks.parser.seed_slack_history(&mut history);
+                        }
+                        slack.retain(|&start| !history.contains(&data.data, start));
+                        history.remember(data);
+                    }
+                    chunk_of_chunks.push((chunk, slack));
                 };
             }
 
@@ -487,7 +536,7 @@ impl<T: ReadSeek> EvtxParser<T> {
                 // Serialize the records in each chunk.
                 let iterators: Vec<Vec<Result<U>>> = chunk_iter
                     .enumerate()
-                    .map(|(i, chunk_res)| match chunk_res {
+                    .map(|(i, (chunk_res, slack))| match chunk_res {
                         Err(err) => vec![Err(err)],
                         Ok(mut chunk) => {
                             let chunk_records_res = chunk.parse(chunk_settings.clone());
@@ -497,9 +546,10 @@ impl<T: ReadSeek> EvtxParser<T> {
                                     chunk_id: i as u64,
                                     source: Box::new(err),
                                 })],
-                                Ok(mut chunk_records) => {
-                                    chunk_records.iter().map(f.clone()).collect()
-                                }
+                                Ok(mut chunk_records) => chunk_records
+                                    .iter_with_slack(slack)
+                                    .map(f.clone())
+                                    .collect(),
                             }
                         }
                     })

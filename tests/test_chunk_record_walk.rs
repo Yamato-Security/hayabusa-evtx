@@ -341,3 +341,226 @@ fn a_template_that_contains_itself_is_an_error() {
     assert!(errors > 0);
     assert_eq!(ok + errors, 2261);
 }
+
+// Retain the bytes of records 51-91 but mark them as free space.
+fn shorten_first_chunk(chunk: &mut [u8], offsets: &[usize]) {
+    chunk[16..24].copy_from_slice(&50u64.to_le_bytes());
+    chunk[32..40].copy_from_slice(&50u64.to_le_bytes());
+    chunk[44..48].copy_from_slice(&(offsets[49] as u32).to_le_bytes());
+    chunk[48..52].copy_from_slice(&(offsets[50] as u32).to_le_bytes());
+}
+
+#[test]
+fn recovers_records_past_free_space_offset() {
+    let data = sample_with_damaged_chunk(shorten_first_chunk);
+    let mut original =
+        EvtxParser::from_buffer(sample()[..CHUNK_START + CHUNK_SIZE].to_vec()).unwrap();
+    let expected: Vec<_> = original
+        .records_json_value()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for recover in [false, true] {
+        let mut parser = EvtxParser::from_buffer(data[..CHUNK_START + CHUNK_SIZE].to_vec())
+            .unwrap()
+            .with_configuration(
+                ParserSettings::default()
+                    .parse_empty_chunks(recover)
+                    .validate_checksums(true),
+            );
+        let records: Vec<_> = parser
+            .records_json_value()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(records.len(), if recover { 91 } else { 50 });
+        for (index, row) in records.iter().enumerate() {
+            let id = (index + 1) as u64;
+            assert_eq!(row.event_record_id, id);
+            assert_eq!(row.data, expected[index].data);
+            assert_eq!(row.timestamp, expected[index].timestamp);
+            assert_eq!(
+                row.allocation,
+                if index < 50 {
+                    RecordAllocation::Allocated
+                } else {
+                    RecordAllocation::Slack
+                }
+            );
+        }
+    }
+}
+
+fn recovered_ids(data: Vec<u8>) -> Vec<u64> {
+    let mut parser = EvtxParser::from_buffer(data[..CHUNK_START + CHUNK_SIZE].to_vec())
+        .unwrap()
+        .with_configuration(
+            ParserSettings::default()
+                .parse_empty_chunks(true)
+                .validate_checksums(true),
+        );
+    parser
+        .records_json_value()
+        .map(|record| record.unwrap().event_record_id)
+        .collect()
+}
+
+#[test]
+fn slack_skips_bad_trailers_and_false_signatures() {
+    let data = sample_with_damaged_chunk(|chunk, offsets| {
+        shorten_first_chunk(chunk, offsets);
+        // A valid-looking signature with a bad trailing size.
+        chunk[offsets[89] - 4..offsets[89]].fill(0);
+        // An oversized candidate near the end of the chunk.
+        let start = read_u32(chunk, 48) as usize;
+        assert!(start < CHUNK_SIZE - 8);
+        chunk[CHUNK_SIZE - 8..CHUNK_SIZE - 4].copy_from_slice(b"**\0\0");
+        chunk[CHUNK_SIZE - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
+    });
+    let expected: Vec<_> = (1..=91).filter(|&id| id != 89).collect();
+    assert_eq!(recovered_ids(data), expected);
+}
+
+#[test]
+fn slack_skips_exact_allocated_copies_but_keeps_repeated_ids() {
+    let data = sample_with_damaged_chunk(|chunk, offsets| {
+        shorten_first_chunk(chunk, offsets);
+        // Replace record 90 with an exact copy of allocated record 3.
+        let record = chunk[offsets[2]..offsets[3]].to_vec();
+        assert!(record.len() <= offsets[90] - offsets[89]);
+        chunk[offsets[89]..offsets[90]].fill(0);
+        chunk[offsets[89]..offsets[89] + record.len()].copy_from_slice(&record);
+        // The header ID repeats, but record 91 has distinct event data.
+        chunk[offsets[90] + 8..offsets[90] + 16].copy_from_slice(&3u64.to_le_bytes());
+    });
+    let mut expected: Vec<_> = (1..=89).collect();
+    expected.push(3);
+    assert_eq!(recovered_ids(data), expected);
+}
+
+#[test]
+fn invalid_slack_record_does_not_hide_the_next_intact_record() {
+    let data = sample_with_damaged_chunk(|chunk, offsets| {
+        shorten_first_chunk(chunk, offsets);
+        // This damaged candidate spans 88 through 90, including intact record 89.
+        // Its framing matches, but it has an invalid template substitution count.
+        let start = offsets[87];
+        let end = offsets[90];
+        let size = ((end - start) as u32).to_le_bytes();
+        chunk[start + 4..start + 8].copy_from_slice(&size);
+        chunk[end - 4..end].copy_from_slice(&size);
+        chunk[start + 38..start + 42].copy_from_slice(&u32::MAX.to_le_bytes());
+    });
+    let expected: Vec<_> = (1..=91).filter(|&id| id != 88 && id != 90).collect();
+    assert_eq!(recovered_ids(data), expected);
+}
+
+#[test]
+fn slack_returns_only_one_copy_of_identical_recovered_bytes() {
+    let data = sample_with_damaged_chunk(|chunk, offsets| {
+        shorten_first_chunk(chunk, offsets);
+        // Replace 90 with an exact copy of slack record 54.
+        assert_eq!(offsets[54] - offsets[53], offsets[90] - offsets[89]);
+        chunk.copy_within(offsets[53]..offsets[54], offsets[89]);
+    });
+    let expected: Vec<_> = (1..=91).filter(|&id| id != 90).collect();
+    assert_eq!(recovered_ids(data), expected);
+}
+
+#[test]
+fn stale_template_references_in_slack_are_not_events_or_errors() {
+    // The last used chunk retains bytes from the previous chunk. Some of those
+    // records still have a usable System template but their payload templates
+    // no longer exist at the offsets in the new chunk.
+    for threads in [1, 4] {
+        let mut parser = EvtxParser::from_buffer(sample())
+            .unwrap()
+            .with_configuration(
+                ParserSettings::default()
+                    .num_threads(threads)
+                    .parse_empty_chunks(true),
+            );
+        let ids = parser
+            .records_json_value()
+            .map(|row| row.unwrap().event_record_id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, (1..=2261).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn slack_requires_readable_event_id_and_channel_names() {
+    for field in ["Channel", "EventID"] {
+        let data = sample_with_damaged_chunk(|chunk, offsets| {
+            shorten_first_chunk(chunk, offsets);
+            // A reused chunk can retain its template but overwrite some of
+            // the referenced names. System then parses as an ordinary object.
+            let encoded: Vec<_> = field.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let pos = chunk
+                .windows(encoded.len())
+                .position(|bytes| bytes == encoded)
+                .unwrap();
+            chunk[pos] = b'X';
+        });
+        // Allocated rows are still available for manual inspection, but the
+        // extra rows can no longer be identified as usable Windows events.
+        assert_eq!(recovered_ids(data), (1..=50).collect::<Vec<_>>(), "{field}");
+    }
+}
+
+#[test]
+fn reused_chunk_buffers_do_not_duplicate_allocated_records_across_chunks() {
+    let full = sample();
+    let short = sample_with_damaged_chunk(shorten_first_chunk);
+    let end = CHUNK_START + CHUNK_SIZE;
+    for (first, second) in [(&full, &short), (&short, &full)] {
+        let mut data = first[..end].to_vec();
+        data.extend_from_slice(&second[CHUNK_START..end]);
+        for threads in [1, 4] {
+            let mut parser = EvtxParser::from_buffer(data.clone())
+                .unwrap()
+                .with_configuration(
+                    ParserSettings::default()
+                        .num_threads(threads)
+                        .parse_empty_chunks(true),
+                );
+            let records = parser
+                .records_json_value()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(records.len(), 91 + 50);
+            assert!(
+                records
+                    .iter()
+                    .all(|r| r.allocation == RecordAllocation::Allocated)
+            );
+        }
+    }
+}
+
+#[test]
+fn earlier_copies_cannot_hide_distinct_slack_or_leak_across_passes() {
+    let end = CHUNK_START + CHUNK_SIZE;
+    let mut data = sample()[..end].to_vec();
+    // Some bytes can survive several chunk writes.
+    let short = sample_with_damaged_chunk(shorten_first_chunk);
+    data.extend_from_slice(&short[CHUNK_START..end]);
+    let changed = sample_with_damaged_chunk(|chunk, offsets| {
+        shorten_first_chunk(chunk, offsets);
+        // Same position, size and ID, but a different record timestamp.
+        chunk[offsets[59] + 16] ^= 1;
+    });
+    data.extend_from_slice(&changed[CHUNK_START..end]);
+    let mut parser = EvtxParser::from_buffer(data).unwrap().with_configuration(
+        ParserSettings::default()
+            .num_threads(1)
+            .parse_empty_chunks(true),
+    );
+    for _ in 0..2 {
+        let recovered: Vec<_> = parser
+            .records()
+            .map(Result::unwrap)
+            .filter(|row| row.allocation == RecordAllocation::Slack)
+            .map(|row| row.event_record_id)
+            .collect();
+        assert_eq!(recovered, [60]);
+    }
+}

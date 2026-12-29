@@ -20,7 +20,7 @@ use byteorder::{ByteOrder, LittleEndian, ReadBytesExt};
 use std::sync::Arc;
 
 use memchr::memmem;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 pub(crate) const EVTX_CHUNK_HEADER_SIZE: usize = 512;
 const EVTX_RECORD_SIGNATURE: &[u8] = b"\x2a\x2a\x00\x00";
@@ -59,6 +59,74 @@ pub struct EvtxChunkHeader {
     //  ----------       ------------------
     strings_offsets: Vec<u32>,
     template_offsets: Vec<u32>,
+}
+
+impl EvtxChunkHeader {
+    fn empty_page(&self) -> bool {
+        self.first_event_record_number == 1
+            && self.first_event_record_id == u64::MAX
+            && self.last_event_record_number == u64::MAX
+            && self.last_event_record_id == u64::MAX
+    }
+
+    fn in_use_end(&self, len: usize) -> Option<usize> {
+        let free = self.free_space_offset as usize;
+        let last = self.last_event_record_data_offset as usize;
+        (!self.empty_page() && free > EVTX_CHUNK_HEADER_SIZE && free <= len && last < free)
+            .then_some(free)
+    }
+
+    pub(crate) fn slack_candidates(&self, bytes: &[u8]) -> VecDeque<usize> {
+        let Some(free) = self.in_use_end(bytes.len()) else {
+            return VecDeque::new();
+        };
+        memmem::find_iter(&bytes[free..], EVTX_RECORD_SIGNATURE)
+            .map(|i| free + i)
+            .filter(|&i| IterChunkRecords::candidate_record(&bytes[i..]).is_some())
+            .collect()
+    }
+}
+
+/// Windows can reuse the start of a chunk buffer and write the old suffix
+/// unchanged. Keep the most recent allocated prefix at each offset, not a
+/// growing set of record IDs. All comparisons are against complete records.
+#[derive(Default)]
+pub(crate) struct SlackHistory {
+    bytes: Vec<u8>,
+    starts: Vec<bool>,
+}
+
+impl SlackHistory {
+    pub(crate) fn remember(&mut self, chunk: &EvtxChunkData) {
+        let Some(free) = chunk.header.in_use_end(chunk.data.len()) else {
+            return;
+        };
+        let last = chunk.header.last_event_record_data_offset as usize;
+        if self.bytes.len() < free {
+            self.bytes.resize(free, 0);
+            self.starts.resize(free, false);
+        }
+        self.bytes[..free].copy_from_slice(&chunk.data[..free]);
+        self.starts[..free].fill(false);
+        let mut offset = EVTX_CHUNK_HEADER_SIZE;
+        while offset <= last {
+            let rest = &chunk.data[offset..free];
+            if !rest.starts_with(EVTX_RECORD_SIGNATURE) {
+                break;
+            }
+            let Some(record) = IterChunkRecords::candidate_record(rest) else {
+                break;
+            };
+            self.starts[offset] = true;
+            offset += record.len();
+        }
+    }
+
+    pub(crate) fn contains(&self, data: &[u8], start: usize) -> bool {
+        self.starts.get(start) == Some(&true)
+            && IterChunkRecords::candidate_record(&data[start..])
+                .is_some_and(|bytes| self.bytes.get(start..start + bytes.len()) == Some(bytes))
+    }
 }
 
 /// A struct which owns all the data associated with a chunk.
@@ -196,30 +264,34 @@ impl<'chunk> EvtxChunk<'chunk> {
         })
     }
 
-    /// Return an iterator of records from the chunk.
-    /// See `IterChunkRecords` for a more detailed explanation regarding the lifetime scopes of the
-    /// resulting records.
+    pub(crate) fn slack_start(&self) -> Option<usize> {
+        if !self.settings.should_parse_empty_chunks() {
+            return None;
+        }
+        self.header
+            .in_use_end(self.data.len())
+            .filter(|&end| end < self.data.len())
+    }
+
+    /// Iterate one chunk. Only a parser with access to other chunks can
+    /// filter their copies in slack.
     pub fn iter(&mut self) -> IterChunkRecords<'_> {
+        let slack = if self.settings.should_parse_empty_chunks() {
+            self.header.slack_candidates(self.data)
+        } else {
+            VecDeque::new()
+        };
+        self.iter_with_slack(slack)
+    }
+
+    pub(crate) fn iter_with_slack(&mut self, slack: VecDeque<usize>) -> IterChunkRecords<'_> {
         let mut offset_array: Option<VecDeque<usize>> = None;
-        // Currently we only support recovering records in empty pages, but, it could be
-        // possible to recover records from chunk slack in the future
         let recovery_type = RecordAllocation::EmptyPage;
-
-        if self.settings.should_parse_empty_chunks() {
-            // If the page is empty, we want to search for possible record signatures
-            if self.header.first_event_record_number == 1
-                && self.header.first_event_record_id == 0xffffffffffffffff
-                && self.header.last_event_record_number == 0xffffffffffffffff
-                && self.header.last_event_record_id == 0xffffffffffffffff
-            {
-                // We know that this page is empty, so lets see if we can recover records
-                let found_signatures: VecDeque<usize> =
-                    memmem::find_iter(self.data, EVTX_RECORD_SIGNATURE).collect();
-
-                // If signatures were found, add them to the offset array
-                if !found_signatures.is_empty() {
-                    offset_array = Some(found_signatures);
-                }
+        if self.settings.should_parse_empty_chunks() && self.header.empty_page() {
+            let found_signatures: VecDeque<usize> =
+                memmem::find_iter(self.data, EVTX_RECORD_SIGNATURE).collect();
+            if !found_signatures.is_empty() {
+                offset_array = Some(found_signatures);
             }
         }
 
@@ -230,6 +302,8 @@ impl<'chunk> EvtxChunk<'chunk> {
             exhausted: false,
             offset_array,
             recovery_type,
+            slack,
+            seen_records: HashSet::new(),
         }
     }
 }
@@ -259,16 +333,19 @@ pub struct IterChunkRecords<'a> {
     offset_from_chunk_start: u64,
     exhausted: bool,
     settings: Arc<ParserSettings>,
-    /// offset_array is used for record recovery when the page is empty
+    /// Candidate offsets for empty-page or slack recovery.
     offset_array: Option<VecDeque<usize>>,
-    /// The recovery method that represents the offset array
     recovery_type: RecordAllocation,
+    /// Validated slack offsets awaiting the end of the allocated walk.
+    slack: VecDeque<usize>,
+    /// Deduplicate by bytes, never by ID. Different writes can reuse the same ID.
+    seen_records: HashSet<&'a [u8]>,
 }
 
 impl IterChunkRecords<'_> {
     fn record_limit(&self) -> usize {
         if self.offset_array.is_some() {
-            // Empty-page recovery has its own offsets and no allocated record area.
+            // Recovered records can extend beyond the allocated record area.
             self.chunk.data.len()
         } else {
             self.chunk
@@ -278,6 +355,24 @@ impl IterChunkRecords<'_> {
         }
     }
 
+    /// Check a candidate's bounds, copied size and BinXML start before decoding.
+    fn candidate_record(record: &[u8]) -> Option<&[u8]> {
+        let size_bytes = record.get(4..8)?;
+        let size = LittleEndian::read_u32(size_bytes) as usize;
+        if size <= RECORD_HEADER_SIZE + RECORD_TRAILER_SIZE + 4
+            || record.get(size - RECORD_TRAILER_SIZE..size) != Some(size_bytes)
+        {
+            return None;
+        }
+        // A fragment starts with a header followed by an element or template.
+        // Also allow a processing instruction before the fragment.
+        matches!(
+            &record[RECORD_HEADER_SIZE..size - RECORD_TRAILER_SIZE],
+            [0x0f, 1, 1, 0, 0x01 | 0x41 | 0x0c, ..] | [0x0a, ..]
+        )
+        .then(|| &record[..size])
+    }
+
     /// A signature and matching size fields can also appear inside a damaged payload.
     /// Require a plausible BinXML start. The last record offset is inclusive, but the
     /// IDs in the chunk header can belong to an older write in a torn chunk.
@@ -285,32 +380,13 @@ impl IterChunkRecords<'_> {
         let data = self.chunk.data;
         let header = self.chunk.header;
         let end = self.record_limit();
-        let is_record = |start: usize| {
-            let record = &data[start..end];
-            let Some(size_bytes) = record.get(4..8) else {
-                return false;
-            };
-            let size = LittleEndian::read_u32(size_bytes) as usize;
-            if size <= RECORD_HEADER_SIZE + RECORD_TRAILER_SIZE + 4
-                || record.get(size - RECORD_TRAILER_SIZE..size) != Some(size_bytes)
-            {
-                return false;
-            }
-            // A fragment starts with a header followed by an element or template.
-            // Also allow a processing instruction before the fragment.
-            matches!(
-                &record[RECORD_HEADER_SIZE..size - RECORD_TRAILER_SIZE],
-                [0x0f, 1, 1, 0, 0x01 | 0x41 | 0x0c, ..] | [0x0a, ..]
-            )
-        };
-
         let search_start = self.offset_from_chunk_start as usize + 1;
         // Include the last three bytes needed for a signature straddling 'before'.
         let search_end = end.min(before.saturating_add(EVTX_RECORD_SIGNATURE.len() - 1));
         memmem::find_iter(data.get(search_start..search_end)?, EVTX_RECORD_SIGNATURE)
             .map(|position| search_start + position)
             .take_while(|&start| header.has_record_at(start as u64, data.len()))
-            .find(|&start| is_record(start))
+            .find(|&start| Self::candidate_record(&data[start..end]).is_some())
             .map(|start| start as u64)
     }
 
@@ -344,13 +420,43 @@ impl IterChunkRecords<'_> {
     }
 }
 
-impl<'a> Iterator for IterChunkRecords<'a> {
-    type Item = std::result::Result<EvtxRecord<'a>, EvtxError>;
+/// A stale name table can still yield a JSON object called System. Require
+/// enough identity for a Windows event, without demanding an EventRecordID
+/// equal to the record header (exports can legitimately renumber records).
+fn slack_has_event_identity(event: &serde_json::Value) -> bool {
+    fn text_or_scalar(value: &serde_json::Value) -> &serde_json::Value {
+        value.get("#text").unwrap_or(value)
+    }
+    let system = &event["Event"]["System"];
+    let id = text_or_scalar(&system["EventID"]);
+    (id.is_u64() || id.as_str().is_some_and(|s| s.trim().parse::<u64>().is_ok()))
+        && text_or_scalar(&system["Channel"])
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+}
 
-    fn next(&mut self) -> Option<<Self as Iterator>::Item> {
+impl<'a> IterChunkRecords<'a> {
+    fn next_record(&mut self) -> Option<Result<EvtxRecord<'a>, EvtxError>> {
         let mut allocation = RecordAllocation::Allocated;
 
-        if let Some(offset_array) = self.offset_array.as_mut() {
+        if self.recovery_type == RecordAllocation::Slack {
+            let offsets = self.offset_array.as_mut()?;
+            loop {
+                let start = offsets.pop_front()?;
+                if start < self.offset_from_chunk_start as usize {
+                    continue;
+                }
+                // Only a successfully decoded record can exclude overlapping candidates.
+                let record = Self::candidate_record(&self.chunk.data[start..])?;
+                if self.seen_records.contains(record) {
+                    self.offset_from_chunk_start = (start + record.len()) as u64;
+                    continue;
+                }
+                self.offset_from_chunk_start = start as u64;
+                allocation = RecordAllocation::Slack;
+                break;
+            }
+        } else if let Some(offset_array) = self.offset_array.as_mut() {
             // If we are using an offset_array, we want to set the offset_from_chunk_start with those values
             {
                 let value = offset_array.pop_back()?;
@@ -448,9 +554,11 @@ impl<'a> Iterator for IterChunkRecords<'a> {
 
         trace!("Need to deserialize {binxml_data_size} bytes of binxml");
 
-        // Advance once even if token parsing fails. Bound reads to this record
-        // while keeping the entire chunk available for shared names and templates.
-        self.offset_from_chunk_start = end as u64;
+        // Allocate no part of the next record to this one. Failed slack candidates
+        // have already been popped and must not advance past another candidate.
+        if allocation != RecordAllocation::Slack {
+            self.offset_from_chunk_start = end as u64;
+        }
         let deserializer = BinXmlDeserializer::init(
             &self.chunk.data[..end - RECORD_TRAILER_SIZE],
             start as u64 + cursor.position(),
@@ -471,14 +579,50 @@ impl<'a> Iterator for IterChunkRecords<'a> {
             }
         };
 
-        Some(Ok(EvtxRecord {
+        let record = EvtxRecord {
             allocation,
             chunk: self.chunk,
             event_record_id: record_header.event_record_id,
             timestamp: record_header.timestamp,
             tokens,
             settings: Arc::clone(&self.settings),
-        }))
+        };
+        if record.allocation == RecordAllocation::Slack {
+            // Tokenization alone cannot prove that the referenced names and templates
+            // are still readable. Check only slack candidates before claiming their span.
+            let rendered = match record.clone().into_json_value() {
+                Ok(rendered) => rendered.data,
+                Err(error) => return Some(Err(error)),
+            };
+            if !slack_has_event_identity(&rendered) {
+                return Some(Err(invalid_record("missing event system data in slack")));
+            }
+        }
+        if record.allocation == RecordAllocation::Slack || !self.slack.is_empty() {
+            self.offset_from_chunk_start = end as u64;
+            self.seen_records.insert(&self.chunk.data[start..end]);
+        }
+        Some(Ok(record))
+    }
+}
+
+impl<'a> Iterator for IterChunkRecords<'a> {
+    type Item = Result<EvtxRecord<'a>, EvtxError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            match self.next_record() {
+                None if !self.slack.is_empty() => {
+                    self.recovery_type = RecordAllocation::Slack;
+                    self.offset_from_chunk_start = self.chunk.header.free_space_offset.into();
+                    self.offset_array = Some(std::mem::take(&mut self.slack));
+                }
+                Some(Err(error)) if self.recovery_type == RecordAllocation::Slack => {
+                    debug!("Skipping invalid slack record: {error}");
+                }
+                result => return result,
+            }
+        }
     }
 }
 
@@ -548,6 +692,24 @@ mod tests {
     use crate::evtx_parser::EVTX_FILE_HEADER_SIZE;
 
     use std::io::Cursor;
+
+    #[test]
+    fn slack_accepts_zero_and_qualifiers_but_rejects_unreadable_fields() {
+        use serde_json::json;
+        let usable = |id, channel| {
+            slack_has_event_identity(&json!({
+                "Event": {"System": {"EventID": id, "Channel": channel}}
+            }))
+        };
+        assert!(usable(json!(0), json!("Application")));
+        assert!(usable(
+            json!({"#attributes": {"Qualifiers": 0}, "#text": "1000"}),
+            json!("Application")
+        ));
+        assert!(!usable(json!("bad"), json!("Application")));
+        assert!(!usable(json!(1), json!("  ")));
+        assert!(!usable(json!(null), json!("System")));
+    }
 
     #[test]
     fn test_parses_evtx_chunk_header() {

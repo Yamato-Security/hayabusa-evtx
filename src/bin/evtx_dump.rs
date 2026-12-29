@@ -460,7 +460,7 @@ fn main() -> Result<()> {
             Arg::new("parse-empty-chunks")
                 .long("parse-empty-chunks")
                 .action(ArgAction::SetTrue)
-                .help(indoc!("Attempt to recover records from empty chunks.")),
+                .help(indoc!("Attempt to recover records from empty chunks and chunk slack.")),
         )
         .arg(
             Arg::new("display-allocation")

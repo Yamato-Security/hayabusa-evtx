@@ -194,6 +194,16 @@ impl<'a> BinXmlValue<'a> {
         size: Option<u16>,
         ansi_codec: AnsiCodec,
     ) -> Result<BinXmlValue<'a>> {
+        Self::from_binxml_stream_with_depth(cursor, chunk, size, ansi_codec, 0)
+    }
+
+    pub(crate) fn from_binxml_stream_with_depth(
+        cursor: &mut Cursor<&'a [u8]>,
+        chunk: Option<&'a EvtxChunk<'a>>,
+        size: Option<u16>,
+        ansi_codec: AnsiCodec,
+        depth: usize,
+    ) -> Result<BinXmlValue<'a>> {
         let value_type_token = try_read!(cursor, u8)?;
 
         let value_type = BinXmlValueType::from_u8(value_type_token).ok_or(
@@ -203,7 +213,14 @@ impl<'a> BinXmlValue<'a> {
             },
         )?;
 
-        let data = Self::deserialize_value_type(&value_type, cursor, chunk, size, ansi_codec)?;
+        let data = Self::deserialize_value_type_with_depth(
+            &value_type,
+            cursor,
+            chunk,
+            size,
+            ansi_codec,
+            depth,
+        )?;
 
         Ok(data)
     }
@@ -214,6 +231,17 @@ impl<'a> BinXmlValue<'a> {
         chunk: Option<&'a EvtxChunk<'a>>,
         size: Option<u16>,
         ansi_codec: AnsiCodec,
+    ) -> Result<BinXmlValue<'a>> {
+        Self::deserialize_value_type_with_depth(value_type, cursor, chunk, size, ansi_codec, 0)
+    }
+
+    pub(crate) fn deserialize_value_type_with_depth(
+        value_type: &BinXmlValueType,
+        cursor: &mut Cursor<&'a [u8]>,
+        chunk: Option<&'a EvtxChunk<'a>>,
+        size: Option<u16>,
+        ansi_codec: AnsiCodec,
+        depth: usize,
     ) -> Result<BinXmlValue<'a>> {
         trace!(
             "Offset `0x{offset:08x} ({offset}): {value_type:?}, {size:?}",
@@ -290,19 +318,25 @@ impl<'a> BinXmlValue<'a> {
                 BinXmlValue::HexInt64Type(try_read!(cursor, hex64)?)
             }
             (BinXmlValueType::BinXmlType, None) => {
-                let tokens = BinXmlDeserializer::read_binxml_fragment(
-                    cursor, chunk, None, true, ansi_codec,
+                let tokens = BinXmlDeserializer::read_binxml_fragment_with_depth(
+                    cursor,
+                    chunk,
+                    None,
+                    true,
+                    ansi_codec,
+                    depth + 1,
                 )?;
 
                 BinXmlValue::BinXmlType(tokens)
             }
             (BinXmlValueType::BinXmlType, Some(sz)) => {
-                let tokens = BinXmlDeserializer::read_binxml_fragment(
+                let tokens = BinXmlDeserializer::read_binxml_fragment_with_depth(
                     cursor,
                     chunk,
                     Some(u32::from(sz)),
                     true,
                     ansi_codec,
+                    depth + 1,
                 )?;
 
                 BinXmlValue::BinXmlType(tokens)

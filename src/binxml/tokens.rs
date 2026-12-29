@@ -19,10 +19,20 @@ use std::io::SeekFrom;
 use crate::AnsiCodec;
 use crate::evtx_chunk::EvtxChunk;
 
+#[cfg(test)]
 pub fn read_template<'a>(
     cursor: &mut Cursor<&'a [u8]>,
     chunk: Option<&'a EvtxChunk<'a>>,
     ansi_codec: AnsiCodec,
+) -> Result<BinXmlTemplateRef<'a>> {
+    read_template_with_depth(cursor, chunk, ansi_codec, 0)
+}
+
+pub(crate) fn read_template_with_depth<'a>(
+    cursor: &mut Cursor<&'a [u8]>,
+    chunk: Option<&'a EvtxChunk<'a>>,
+    ansi_codec: AnsiCodec,
+    depth: usize,
 ) -> Result<BinXmlTemplateRef<'a>> {
     trace!("TemplateInstance at {}", cursor.position());
 
@@ -76,12 +86,13 @@ pub fn read_template<'a>(
             offset = position_before_reading_value,
             substitution = descriptor.value_type,
         );
-        let value = BinXmlValue::deserialize_value_type(
+        let value = BinXmlValue::deserialize_value_type_with_depth(
             &descriptor.value_type,
             cursor,
             chunk,
             Some(descriptor.size),
             ansi_codec,
+            depth,
         )?;
 
         trace!("\t {value:?}");

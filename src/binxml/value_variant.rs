@@ -317,23 +317,11 @@ impl<'a> BinXmlValue<'a> {
             (BinXmlValueType::HexInt64Type, _) => {
                 BinXmlValue::HexInt64Type(try_read!(cursor, hex64)?)
             }
-            (BinXmlValueType::BinXmlType, None) => {
+            (BinXmlValueType::BinXmlType, size) => {
                 let tokens = BinXmlDeserializer::read_binxml_fragment_with_depth(
                     cursor,
                     chunk,
-                    None,
-                    true,
-                    ansi_codec,
-                    depth + 1,
-                )?;
-
-                BinXmlValue::BinXmlType(tokens)
-            }
-            (BinXmlValueType::BinXmlType, Some(sz)) => {
-                let tokens = BinXmlDeserializer::read_binxml_fragment_with_depth(
-                    cursor,
-                    chunk,
-                    Some(u32::from(sz)),
+                    size.map(u32::from),
                     true,
                     ansi_codec,
                     depth + 1,

@@ -19,15 +19,6 @@ use std::io::SeekFrom;
 use crate::AnsiCodec;
 use crate::evtx_chunk::EvtxChunk;
 
-#[cfg(test)]
-pub fn read_template<'a>(
-    cursor: &mut Cursor<&'a [u8]>,
-    chunk: Option<&'a EvtxChunk<'a>>,
-    ansi_codec: AnsiCodec,
-) -> Result<BinXmlTemplateRef<'a>> {
-    read_template_with_depth(cursor, chunk, ansi_codec, 0)
-}
-
 pub(crate) fn read_template_with_depth<'a>(
     cursor: &mut Cursor<&'a [u8]>,
     chunk: Option<&'a EvtxChunk<'a>>,
@@ -336,10 +327,32 @@ mod tests {
     }
 
     #[test]
+    fn a_sized_template_substitution_shares_the_fragment_depth_limit() {
+        use crate::binxml::deserializer::MAX_BINXML_DEPTH;
+
+        // One sized BinXML substitution containing only an end-of-stream token.
+        let mut data = template_data(1);
+        data.extend_from_slice(&[1, 0, 0x21, 0, 0]);
+        for depth in [MAX_BINXML_DEPTH - 1, MAX_BINXML_DEPTH] {
+            let mut cursor = Cursor::new(data.as_slice());
+            let result = read_template_with_depth(&mut cursor, None, WINDOWS_1252, depth);
+            if depth == MAX_BINXML_DEPTH {
+                assert!(matches!(
+                    result,
+                    Err(DeserializationError::UnexpectedIoError(_))
+                ));
+            } else {
+                result.unwrap();
+                assert_eq!(cursor.position(), data.len() as u64);
+            }
+        }
+    }
+
+    #[test]
     fn test_oversized_substitution_count_returns_error() {
         let data = template_data(u32::MAX);
         let mut cursor = Cursor::new(data.as_slice());
-        let error = read_template(&mut cursor, None, WINDOWS_1252).unwrap_err();
+        let error = read_template_with_depth(&mut cursor, None, WINDOWS_1252, 0).unwrap_err();
         assert!(matches!(
             error,
             DeserializationError::FailedToReadToken { .. }
@@ -353,7 +366,7 @@ mod tests {
             let mut data = template_data(2);
             data.resize(data.len() + descriptor_bytes, 0);
             let mut cursor = Cursor::new(data.as_slice());
-            let error = read_template(&mut cursor, None, WINDOWS_1252).unwrap_err();
+            let error = read_template_with_depth(&mut cursor, None, WINDOWS_1252, 0).unwrap_err();
             assert!(matches!(
                 error,
                 DeserializationError::FailedToReadToken { .. }
@@ -368,7 +381,7 @@ mod tests {
             let mut data = template_data(count);
             data.resize(data.len() + count as usize * 4, 0);
             let mut cursor = Cursor::new(data.as_slice());
-            let template = read_template(&mut cursor, None, WINDOWS_1252).unwrap();
+            let template = read_template_with_depth(&mut cursor, None, WINDOWS_1252, 0).unwrap();
             assert_eq!(template.substitution_array.len(), count as usize);
             assert!(
                 template.substitution_array.iter().all(|value| {
@@ -385,7 +398,7 @@ mod tests {
         // Two UInt8 descriptors followed by their values.
         data.extend_from_slice(&[1, 0, 4, 0, 1, 0, 4, 0, 42, 99]);
         let mut cursor = Cursor::new(data.as_slice());
-        let template = read_template(&mut cursor, None, WINDOWS_1252).unwrap();
+        let template = read_template_with_depth(&mut cursor, None, WINDOWS_1252, 0).unwrap();
         assert_eq!(
             template.substitution_array,
             vec![

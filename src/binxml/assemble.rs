@@ -243,6 +243,16 @@ pub fn create_record_model<'a>(
 const BINXML_NAME_LINK_SIZE: u32 = 6;
 /// Records nest only a few templates. A damaged template can contain itself, which never ends.
 const MAX_TEMPLATE_DEPTH: usize = 32;
+/// Shallow template DAGs stay within `MAX_TEMPLATE_DEPTH` while multiplying expansions and output
+/// exponentially (Billion Laughs). Bound total expansions and emitted tokens per record.
+const MAX_TEMPLATE_EXPANSIONS: usize = 4_096;
+const MAX_EXPANDED_TOKENS: usize = 65_536;
+
+#[derive(Default)]
+struct ExpansionBudget {
+    template_expansions: usize,
+    emitted_tokens: usize,
+}
 
 fn expand_string_ref<'a>(
     string_ref: &BinXmlNameRef,
@@ -270,6 +280,7 @@ fn expand_token_substitution<'a>(
     chunk: &'a EvtxChunk<'a>,
     stack: &mut Vec<Cow<'a, BinXMLDeserializedTokens<'a>>>,
     depth: usize,
+    budget: &mut ExpansionBudget,
 ) -> Result<()> {
     if substitution_descriptor.ignore {
         return Ok(());
@@ -284,13 +295,14 @@ fn expand_token_substitution<'a>(
             value,
             BinXMLDeserializedTokens::Value(BinXmlValue::NullType),
         );
-        _expand_templates(Cow::Owned(value), chunk, stack, depth)?;
+        _expand_templates(Cow::Owned(value), chunk, stack, depth, budget)?;
     } else {
         _expand_templates(
             Cow::Owned(BinXMLDeserializedTokens::Value(BinXmlValue::NullType)),
             chunk,
             stack,
             depth,
+            budget,
         )?;
     }
 
@@ -302,10 +314,17 @@ fn expand_template<'a>(
     chunk: &'a EvtxChunk<'a>,
     stack: &mut Vec<Cow<'a, BinXMLDeserializedTokens<'a>>>,
     depth: usize,
+    budget: &mut ExpansionBudget,
 ) -> Result<()> {
     if depth > MAX_TEMPLATE_DEPTH {
         return Err(EvtxError::FailedToCreateRecordModel(
             "Too many nested templates",
+        ));
+    }
+    budget.template_expansions = budget.template_expansions.saturating_add(1);
+    if budget.template_expansions > MAX_TEMPLATE_EXPANSIONS {
+        return Err(EvtxError::FailedToCreateRecordModel(
+            "Template expansion limit exceeded",
         ));
     }
 
@@ -322,9 +341,10 @@ fn expand_template<'a>(
                     chunk,
                     stack,
                     depth,
+                    budget,
                 )?;
             } else {
-                _expand_templates(Cow::Borrowed(token), chunk, stack, depth)?;
+                _expand_templates(Cow::Borrowed(token), chunk, stack, depth, budget)?;
             }
         }
     } else {
@@ -349,9 +369,10 @@ fn expand_template<'a>(
                     chunk,
                     stack,
                     depth,
+                    budget,
                 )?;
             } else {
-                _expand_templates(Cow::Owned(token), chunk, stack, depth)?;
+                _expand_templates(Cow::Owned(token), chunk, stack, depth, budget)?;
             }
         }
     };
@@ -364,33 +385,42 @@ fn _expand_templates<'a>(
     chunk: &'a EvtxChunk<'a>,
     stack: &mut Vec<Cow<'a, BinXMLDeserializedTokens<'a>>>,
     depth: usize,
+    budget: &mut ExpansionBudget,
 ) -> Result<()> {
     match token {
         // Owned values can be consumed when flatting, and passed on as owned.
         Cow::Owned(BinXMLDeserializedTokens::Value(BinXmlValue::BinXmlType(tokens))) => {
             for token in tokens.into_iter() {
-                _expand_templates(Cow::Owned(token), chunk, stack, depth)?;
+                _expand_templates(Cow::Owned(token), chunk, stack, depth, budget)?;
             }
         }
 
         Cow::Borrowed(BinXMLDeserializedTokens::Value(BinXmlValue::BinXmlType(tokens))) => {
             for token in tokens.iter() {
-                _expand_templates(Cow::Borrowed(token), chunk, stack, depth)?;
+                _expand_templates(Cow::Borrowed(token), chunk, stack, depth, budget)?;
             }
         }
         // Actual template handling.
         Cow::Owned(BinXMLDeserializedTokens::TemplateInstance(template)) => {
-            expand_template(template, chunk, stack, depth + 1)?;
+            expand_template(template, chunk, stack, depth + 1, budget)?;
         }
         Cow::Borrowed(BinXMLDeserializedTokens::TemplateInstance(template)) => {
             // This can happen if a template has a token which is:
             // 1. Another template.
             // 2. Is not a substitution (because they are `Owned` values).
             // We never actually see this in practice, so we don't mind paying for `clone` here.
-            expand_template(template.clone(), chunk, stack, depth + 1)?;
+            expand_template(template.clone(), chunk, stack, depth + 1, budget)?;
         }
 
-        _ => stack.push(token),
+        _ => {
+            budget.emitted_tokens = budget.emitted_tokens.saturating_add(1);
+            if budget.emitted_tokens > MAX_EXPANDED_TOKENS {
+                return Err(EvtxError::FailedToCreateRecordModel(
+                    "Template expansion limit exceeded",
+                ));
+            }
+            stack.push(token);
+        }
     }
 
     Ok(())
@@ -402,9 +432,10 @@ pub fn expand_templates<'a>(
 ) -> Result<Vec<Cow<'a, BinXMLDeserializedTokens<'a>>>> {
     // We can assume the new tree will be at least as big as the old one.
     let mut stack = Vec::with_capacity(token_tree.len());
+    let mut budget = ExpansionBudget::default();
 
     for token in token_tree {
-        _expand_templates(Cow::Owned(token), chunk, &mut stack, 0)?
+        _expand_templates(Cow::Owned(token), chunk, &mut stack, 0, &mut budget)?
     }
 
     Ok(stack)
@@ -423,5 +454,141 @@ mod tests {
         let chunk = data.parse(Arc::new(ParserSettings::default())).unwrap();
         let name = BinXmlNameRef { offset: u32::MAX };
         assert!(expand_string_ref(&name, &chunk).is_err());
+    }
+
+    // Build a minimal valid 64 KiB EVTX chunk whose template table forms a shallow DAG:
+    // T_0 references T_1 `fanout` times, ..., T_{levels-1} references T_{levels},
+    // and T_{levels} holds either a single NullType value or just EndOfStream.
+    // Max nesting depth is only `levels` (well below MAX_TEMPLATE_DEPTH = 32).
+    fn build_dag_chunk(levels: usize, fanout: usize, emit_leaf_token: bool) -> Vec<u8> {
+        const CHUNK_SIZE: usize = 65536;
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        buf[0..8].copy_from_slice(b"ElfChnk\0");
+        // Write header fields so EvtxChunkData::parse accepts the chunk cleanly.
+        buf[44..48].copy_from_slice(&512u32.to_le_bytes()); // last_event_record_data_offset
+        buf[48..52].copy_from_slice(&512u32.to_le_bytes()); // free_space_offset
+
+        let mut offsets = vec![0u32; levels + 1];
+        let mut pos = 512usize;
+        for i in (0..=levels).rev() {
+            offsets[i] = pos as u32;
+            let body_len = if i == levels {
+                if emit_leaf_token { 2 + 1 } else { 1 } // Value(NullType) + EOS, or EOS
+            } else {
+                fanout * 14 + 1 // `fanout` TemplateInstance refs (10B header + 4B sub count) + EOS
+            };
+            let next = if i == levels { 0 } else { offsets[i + 1] };
+            buf[pos..pos + 4].copy_from_slice(&next.to_le_bytes()); // next_template_offset
+            // template_id (16 bytes) left zeroed at pos+4..pos+20
+            buf[pos + 20..pos + 24].copy_from_slice(&(body_len as u32).to_le_bytes());
+            let mut p = pos + 24;
+            if i == levels {
+                if emit_leaf_token {
+                    buf[p] = 0x05; // BinXMLRawToken::Value
+                    buf[p + 1] = 0x00; // BinXmlValueType::NullType
+                    p += 2;
+                }
+                buf[p] = 0x00; // EndOfStream
+            } else {
+                let target = offsets[i + 1];
+                for _ in 0..fanout {
+                    buf[p] = 0x0c; // BinXMLRawToken::TemplateInstance
+                    buf[p + 1] = 0x01; // resident=1
+                    buf[p + 2..p + 6].copy_from_slice(&0u32.to_le_bytes()); // template_id prefix
+                    buf[p + 6..p + 10].copy_from_slice(&target.to_le_bytes());
+                    buf[p + 10..p + 14].copy_from_slice(&0u32.to_le_bytes()); // number_of_substitutions=0
+                    p += 14;
+                }
+                buf[p] = 0x00; // EndOfStream
+            }
+            pos += 24 + body_len;
+        }
+        // Template table bucket 0 points to T_0 (at offset 384..512 in EVTX chunk header).
+        buf[384..388].copy_from_slice(&offsets[0].to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn shallow_template_dag_is_rejected_before_exponential_expansion() {
+        // 7 levels x fanout 4 = 4^7 = 16,384 leaves (21,845 expansions), depth only 7.
+        for emit_leaf in [true, false] {
+            let raw = build_dag_chunk(7, 4, emit_leaf);
+            let mut chunk_data = EvtxChunkData::new(raw, false).unwrap();
+            let chunk = chunk_data
+                .parse(Arc::new(ParserSettings::default()))
+                .unwrap();
+            let root_offset = u32::from_le_bytes(chunk.data[384..388].try_into().unwrap());
+            let root = vec![BinXMLDeserializedTokens::TemplateInstance(
+                BinXmlTemplateRef {
+                    template_def_offset: root_offset,
+                    substitution_array: vec![],
+                },
+            )];
+            let err = expand_templates(root, &chunk)
+                .expect_err("expected shallow template DAG to hit expansion budget");
+            assert!(
+                err.to_string().contains("expansion limit"),
+                "unexpected error (emit_leaf={emit_leaf}): {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn emitted_token_budget_stops_wide_template_amplification() {
+        // Only 5 template expansions, but 4 * 17,000 = 68,000 leaf tokens (> MAX_EXPANDED_TOKENS).
+        const CHUNK_SIZE: usize = 65536;
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        buf[0..8].copy_from_slice(b"ElfChnk\0");
+        buf[44..48].copy_from_slice(&512u32.to_le_bytes());
+        buf[48..52].copy_from_slice(&512u32.to_le_bytes());
+
+        let leaf_offset = 512usize;
+        let leaf_count = 17_000usize;
+        let leaf_body_len = leaf_count * 2 + 1;
+        buf[leaf_offset + 20..leaf_offset + 24]
+            .copy_from_slice(&(leaf_body_len as u32).to_le_bytes());
+        let mut p = leaf_offset + 24;
+        for _ in 0..leaf_count {
+            buf[p] = 0x05; // Value
+            buf[p + 1] = 0x00; // NullType
+            p += 2;
+        }
+        buf[p] = 0x00; // EndOfStream
+
+        let root_offset = leaf_offset + 24 + leaf_body_len;
+        let fanout = 4usize;
+        let root_body_len = fanout * 14 + 1;
+        buf[root_offset..root_offset + 4].copy_from_slice(&(leaf_offset as u32).to_le_bytes());
+        buf[root_offset + 20..root_offset + 24]
+            .copy_from_slice(&(root_body_len as u32).to_le_bytes());
+        let mut p = root_offset + 24;
+        for _ in 0..fanout {
+            buf[p] = 0x0c; // TemplateInstance
+            buf[p + 1] = 0x01;
+            buf[p + 2..p + 6].copy_from_slice(&0u32.to_le_bytes());
+            buf[p + 6..p + 10].copy_from_slice(&(leaf_offset as u32).to_le_bytes());
+            buf[p + 10..p + 14].copy_from_slice(&0u32.to_le_bytes());
+            p += 14;
+        }
+        buf[p] = 0x00;
+
+        buf[384..388].copy_from_slice(&(root_offset as u32).to_le_bytes());
+
+        let mut chunk_data = EvtxChunkData::new(buf, false).unwrap();
+        let chunk = chunk_data
+            .parse(Arc::new(ParserSettings::default()))
+            .unwrap();
+        let root = vec![BinXMLDeserializedTokens::TemplateInstance(
+            BinXmlTemplateRef {
+                template_def_offset: root_offset as u32,
+                substitution_array: vec![],
+            },
+        )];
+        let err = expand_templates(root, &chunk)
+            .expect_err("expected wide template amplification to hit emitted token budget");
+        assert!(
+            err.to_string().contains("expansion limit"),
+            "unexpected error: {err}"
+        );
     }
 }

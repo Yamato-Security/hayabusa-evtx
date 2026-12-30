@@ -200,18 +200,29 @@ macro_rules! try_read {
 
 macro_rules! try_read_sized_array {
     ($cursor: ident, $unit: ident, $size: ident) => {{
+        let size = usize::from($size);
+        let data = *$cursor.get_ref();
+        let start = usize::try_from($cursor.position())
+            .ok()
+            .filter(|&s| data.get(s..).and_then(|rest| rest.get(..size)).is_some())
+            .ok_or_else(|| {
+                WrappedIoError::io_error_with_message(
+                    std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
+                    "array value_variant exceeds the input buffer",
+                    $cursor,
+                )
+            })?;
+        let slice = &data[start..start + size];
+        let mut sub_buf = std::io::Cursor::new(slice);
+        let sub_cursor = &mut sub_buf;
         let mut array = vec![];
-        let start_pos = $cursor.position();
 
-        loop {
-            if ($cursor.position() - start_pos) >= u64::from($size) {
-                break;
-            }
-
-            let val = try_read!($cursor, $unit)?;
+        while sub_cursor.position() < u64::from($size) {
+            let val = try_read!(sub_cursor, $unit)?;
             array.push(val);
         }
 
+        $cursor.set_position((start + size) as u64);
         array
     }};
 }

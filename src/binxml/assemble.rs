@@ -247,11 +247,26 @@ const MAX_TEMPLATE_DEPTH: usize = 32;
 /// exponentially (Billion Laughs). Bound total expansions and emitted tokens per record.
 const MAX_TEMPLATE_EXPANSIONS: usize = 4_096;
 const MAX_EXPANDED_TOKENS: usize = 65_536;
+// Descriptors and fragment wrappers also cost work even when they emit nothing.
+const MAX_VISITED_TOKENS: usize = 2 * MAX_EXPANDED_TOKENS;
 
 #[derive(Default)]
 struct ExpansionBudget {
     template_expansions: usize,
     emitted_tokens: usize,
+    visited_tokens: usize,
+}
+
+impl ExpansionBudget {
+    fn visit_tokens(&mut self, count: usize) -> Result<()> {
+        if count > MAX_VISITED_TOKENS - self.visited_tokens {
+            return Err(EvtxError::FailedToCreateRecordModel(
+                "Template traversal limit exceeded",
+            ));
+        }
+        self.visited_tokens += count;
+        Ok(())
+    }
 }
 
 fn expand_string_ref<'a>(
@@ -333,6 +348,7 @@ fn expand_template<'a>(
         .get_template(template.template_def_offset)
     {
         // We expect to find all the templates in the template cache.
+        budget.visit_tokens(template_def.tokens.len())?;
         for token in template_def.tokens.iter() {
             if let BinXMLDeserializedTokens::Substitution(substitution_descriptor) = token {
                 expand_token_substitution(
@@ -361,6 +377,7 @@ fn expand_template<'a>(
         let template_def =
             read_template_definition(&mut cursor, Some(chunk), chunk.settings.get_ansi_codec())?;
 
+        budget.visit_tokens(template_def.tokens.len())?;
         for token in template_def.tokens {
             if let BinXMLDeserializedTokens::Substitution(ref substitution_descriptor) = token {
                 expand_token_substitution(
@@ -390,12 +407,14 @@ fn _expand_templates<'a>(
     match token {
         // Owned values can be consumed when flatting, and passed on as owned.
         Cow::Owned(BinXMLDeserializedTokens::Value(BinXmlValue::BinXmlType(tokens))) => {
+            budget.visit_tokens(tokens.len())?;
             for token in tokens.into_iter() {
                 _expand_templates(Cow::Owned(token), chunk, stack, depth, budget)?;
             }
         }
 
         Cow::Borrowed(BinXMLDeserializedTokens::Value(BinXmlValue::BinXmlType(tokens))) => {
+            budget.visit_tokens(tokens.len())?;
             for token in tokens.iter() {
                 _expand_templates(Cow::Borrowed(token), chunk, stack, depth, budget)?;
             }
@@ -430,9 +449,9 @@ pub fn expand_templates<'a>(
     token_tree: Vec<BinXMLDeserializedTokens<'a>>,
     chunk: &'a EvtxChunk<'a>,
 ) -> Result<Vec<Cow<'a, BinXMLDeserializedTokens<'a>>>> {
-    // We can assume the new tree will be at least as big as the old one.
-    let mut stack = Vec::with_capacity(token_tree.len());
     let mut budget = ExpansionBudget::default();
+    budget.visit_tokens(token_tree.len())?;
+    let mut stack = Vec::with_capacity(token_tree.len().min(MAX_EXPANDED_TOKENS));
 
     for token in token_tree {
         _expand_templates(Cow::Owned(token), chunk, &mut stack, 0, &mut budget)?
@@ -446,6 +465,39 @@ mod tests {
     use super::*;
     use crate::{EvtxChunkData, ParserSettings};
     use std::sync::Arc;
+
+    #[test]
+    fn template_visits_consume_the_remaining_record_budget() {
+        let sample = include_bytes!("../../samples/security.evtx");
+        let mut data = EvtxChunkData::new(sample[4096..4096 + 65536].to_vec(), true).unwrap();
+        let mut chunk = data.parse(Arc::new(ParserSettings::default())).unwrap();
+        let offset = chunk.data[384..512]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .find(|offset| *offset != 0)
+            .unwrap();
+        for cached in [true, false] {
+            if !cached {
+                chunk.template_table = crate::template_cache::TemplateCache::new();
+            }
+            let mut budget = ExpansionBudget::default();
+            budget.visit_tokens(MAX_VISITED_TOKENS).unwrap();
+            let mut output = Vec::new();
+            let template = BinXmlTemplateRef {
+                template_def_offset: offset,
+                substitution_array: vec![],
+            };
+            let err = expand_template(template, &chunk, &mut output, 1, &mut budget).unwrap_err();
+            assert!(matches!(
+                err,
+                EvtxError::FailedToCreateRecordModel("Template traversal limit exceeded")
+            ));
+            assert!(output.is_empty());
+        }
+    }
 
     #[test]
     fn an_invalid_name_offset_cannot_wrap_into_the_chunk_header() {

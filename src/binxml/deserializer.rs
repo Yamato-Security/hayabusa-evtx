@@ -101,9 +101,19 @@ impl<'a> BinXmlDeserializer<'a> {
         }
 
         let offset = cursor.position();
+        let data = *cursor.get_ref();
+        // Keep reads within the declared fragment length while still allowing
+        // dirty headers whose data_size exceeds the chunk to stop at EndOfStream.
+        let bounded_data = match data_size {
+            Some(sz) => {
+                let end = offset.saturating_add(u64::from(sz)).min(data.len() as u64);
+                &data[..end as usize]
+            }
+            None => data,
+        };
 
         let de = BinXmlDeserializer::init(
-            cursor.get_ref(),
+            bounded_data,
             offset,
             chunk,
             is_inside_substitution,
@@ -361,6 +371,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_sized_fragment_does_not_read_past_declared_length() {
+        let codec = ParserSettings::default().get_ansi_codec();
+        // Value(StringType, len=4 UTF-16 chars) = 12 bytes, plus EndOfStream.
+        // Declaring a 4-byte fragment must not read into the trailing bytes.
+        let payload = [
+            0x05, 0x01, // BinXMLRawToken::Value, BinXmlValueType::StringType
+            0x04, 0x00, // 4 UTF-16 characters (8 bytes follow)
+            b'A', 0x00, b'B', 0x00, b'C', 0x00, b'D', 0x00, 0x00, // EndOfStream
+        ];
+        let mut cursor = std::io::Cursor::new(payload.as_slice());
+        assert!(
+            super::BinXmlDeserializer::read_binxml_fragment(
+                &mut cursor,
+                None,
+                Some(4),
+                false,
+                codec,
+            )
+            .is_err(),
+            "fragment declared as 4 bytes read past its boundary (cursor={})",
+            cursor.position()
+        );
+
+        // A fragment whose data_size exceeds the buffer still stops safely at EndOfStream
+        // (matching dirty template headers in real EVTX chunks) and errors cleanly on EOF.
+        let eos = [0x00u8];
+        let mut eos_cursor = std::io::Cursor::new(eos.as_slice());
+        let eos_tokens = super::BinXmlDeserializer::read_binxml_fragment(
+            &mut eos_cursor,
+            None,
+            Some(64),
+            false,
+            codec,
+        )
+        .unwrap();
+        assert_eq!(eos_tokens.len(), 1);
+        assert_eq!(eos_cursor.position(), 1);
+
+        let truncated = [0x05, 0x01, 0x02, 0x00, b'A', 0x00];
+        let mut trunc_cursor = std::io::Cursor::new(truncated.as_slice());
+        assert!(
+            super::BinXmlDeserializer::read_binxml_fragment(
+                &mut trunc_cursor,
+                None,
+                Some(64),
+                false,
+                codec,
+            )
+            .is_err(),
+            "truncated fragment should error at input EOF"
+        );
+
+        // Exact-sized fragment still succeeds and leaves trailing bytes untouched.
+        let exact = [0x05, 0x01, 0x01, 0x00, b'X', 0x00, 0x99];
+        let mut exact_cursor = std::io::Cursor::new(exact.as_slice());
+        let tokens = super::BinXmlDeserializer::read_binxml_fragment(
+            &mut exact_cursor,
+            None,
+            Some(6),
+            false,
+            codec,
+        )
+        .unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(exact_cursor.position(), 6);
     }
 
     #[test]

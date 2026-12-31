@@ -1,5 +1,11 @@
 # Changelog
 
+## [x.x.x - xxxx/xx/xx]
+
+**Bug fixes:**
+
+- Recover complete EVTX records from chunks with reset boundaries or a cleared fixed header, including a final chunk cut short in unused padding. Report chunk errors using the physical chunk number across worker batches. (#112) (@HeyAvijitRoy)
+
 ## [0.11.0 - 2026-12-29]
 
 - Read the records in a last chunk that the end of the file cuts off, for example after an interrupted copy. They were dropped without an error. The records that fit are now read, and the records that the cut removes are reported once as `EvtxError::TruncatedChunk`. A cut in the chunk's free space loses no records and reports no error. A recognizable but incomplete chunk header is reported separately. Padding after the last whole chunk is ignored. [Hayabusa #2019](https://github.com/Yamato-Security/hayabusa/issues/2019)

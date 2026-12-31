@@ -673,6 +673,31 @@ mod tests {
     }
 
     #[test]
+    fn array_element_error_keeps_its_input_offset() {
+        use std::error::Error;
+        let mut data = vec![0; 32];
+        // A complete NUL-terminated string with an unpaired UTF-16 surrogate.
+        data.extend_from_slice(&[0x00, 0xdc, 0, 0]);
+        let mut cursor = Cursor::new(data.as_slice());
+        cursor.set_position(32);
+        let err = BinXmlValue::deserialize_value_type(
+            &BinXmlValueType::StringArrayType,
+            &mut cursor,
+            None,
+            Some(4),
+            encoding_rs::WINDOWS_1252,
+        )
+        .unwrap_err();
+        assert!(
+            err.source()
+                .unwrap()
+                .to_string()
+                .contains("0x00000024 (36)")
+        );
+        assert_eq!(cursor.position(), 32);
+    }
+
+    #[test]
     fn sized_arrays_do_not_read_past_declared_size() {
         // UInt64ArrayType with declared size 5 must not consume bytes 5..8.
         let buf: &[u8] = &[1, 2, 3, 4, 5, 0xaa, 0xbb, 0xcc];

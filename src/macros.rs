@@ -200,11 +200,11 @@ macro_rules! try_read {
 
 macro_rules! try_read_sized_array {
     ($cursor: ident, $unit: ident, $size: ident) => {{
-        let size = usize::from($size);
+        let start = $cursor.position();
         let data = *$cursor.get_ref();
-        let start = usize::try_from($cursor.position())
-            .ok()
-            .filter(|&s| data.get(s..).and_then(|rest| rest.get(..size)).is_some())
+        let end = start
+            .checked_add(u64::from($size))
+            .filter(|&end| end <= data.len() as u64)
             .ok_or_else(|| {
                 WrappedIoError::io_error_with_message(
                     std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
@@ -212,17 +212,19 @@ macro_rules! try_read_sized_array {
                     $cursor,
                 )
             })?;
-        let slice = &data[start..start + size];
-        let mut sub_buf = std::io::Cursor::new(slice);
+        // Bound forward reads at the end of the value while retaining the
+        // original coordinate system for element errors and their diagnostics.
+        let mut sub_buf = std::io::Cursor::new(&data[..end as usize]);
+        sub_buf.set_position(start);
         let sub_cursor = &mut sub_buf;
         let mut array = vec![];
 
-        while sub_cursor.position() < u64::from($size) {
+        while sub_cursor.position() < end {
             let val = try_read!(sub_cursor, $unit)?;
             array.push(val);
         }
 
-        $cursor.set_position((start + size) as u64);
+        $cursor.set_position(end);
         array
     }};
 }

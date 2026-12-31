@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 use log::trace;
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::{Cursor, Seek, SeekFrom};
 use std::string::ToString;
 use winstructs::security::Sid;
 
@@ -362,8 +362,19 @@ impl<'a> BinXmlValue<'a> {
                 BinXmlValue::Int8ArrayType(try_read_sized_array!(cursor, i8, sz))
             }
             (BinXmlValueType::UInt8ArrayType, Some(sz)) => {
-                let mut data = vec![0; sz as usize];
-                cursor.read_exact(&mut data).map_err(|e| {
+                let data = *cursor.get_ref();
+                let bytes = usize::try_from(cursor.position())
+                    .ok()
+                    .and_then(|start| data.get(start..))
+                    .and_then(|rest| rest.get(..usize::from(sz)))
+                    .ok_or_else(|| {
+                        WrappedIoError::io_error_with_message(
+                            std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
+                            "Failed to read `UInt8ArrayType`",
+                            cursor,
+                        )
+                    })?;
+                cursor.seek(SeekFrom::Current(i64::from(sz))).map_err(|e| {
                     WrappedIoError::io_error_with_message(
                         e,
                         "Failed to read `UInt8ArrayType`",
@@ -371,7 +382,7 @@ impl<'a> BinXmlValue<'a> {
                     )
                 })?;
 
-                BinXmlValue::UInt8ArrayType(data)
+                BinXmlValue::UInt8ArrayType(bytes.to_vec())
             }
             (BinXmlValueType::Int16ArrayType, Some(sz)) => {
                 BinXmlValue::Int16ArrayType(try_read_sized_array!(cursor, i16, sz))
@@ -659,6 +670,85 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn array_element_error_keeps_its_input_offset() {
+        use std::error::Error;
+        let mut data = vec![0; 32];
+        // A complete NUL-terminated string with an unpaired UTF-16 surrogate.
+        data.extend_from_slice(&[0x00, 0xdc, 0, 0]);
+        let mut cursor = Cursor::new(data.as_slice());
+        cursor.set_position(32);
+        let err = BinXmlValue::deserialize_value_type(
+            &BinXmlValueType::StringArrayType,
+            &mut cursor,
+            None,
+            Some(4),
+            encoding_rs::WINDOWS_1252,
+        )
+        .unwrap_err();
+        assert!(
+            err.source()
+                .unwrap()
+                .to_string()
+                .contains("0x00000024 (36)")
+        );
+        assert_eq!(cursor.position(), 32);
+    }
+
+    #[test]
+    fn sized_arrays_do_not_read_past_declared_size() {
+        // UInt64ArrayType with declared size 5 must not consume bytes 5..8.
+        let buf: &[u8] = &[1, 2, 3, 4, 5, 0xaa, 0xbb, 0xcc];
+        let mut cursor = Cursor::new(buf);
+        let res = BinXmlValue::deserialize_value_type(
+            &BinXmlValueType::UInt64ArrayType,
+            &mut cursor,
+            None,
+            Some(5),
+            encoding_rs::WINDOWS_1252,
+        );
+        assert!(res.is_err());
+
+        // StringArrayType without NUL terminator inside declared size must fail
+        // rather than reading into following bytes.
+        let sbuf: &[u8] = &[b'a', 0, b'b', 0, 0, 0];
+        let mut scursor = Cursor::new(sbuf);
+        let sres = BinXmlValue::deserialize_value_type(
+            &BinXmlValueType::StringArrayType,
+            &mut scursor,
+            None,
+            Some(2),
+            encoding_rs::WINDOWS_1252,
+        );
+        assert!(sres.is_err());
+
+        // UInt8ArrayType exceeding buffer fails without allocating declared size.
+        let bbuf: &[u8] = &[1, 2];
+        let mut bcursor = Cursor::new(bbuf);
+        let bres = BinXmlValue::deserialize_value_type(
+            &BinXmlValueType::UInt8ArrayType,
+            &mut bcursor,
+            None,
+            Some(u16::MAX),
+            encoding_rs::WINDOWS_1252,
+        );
+        assert!(bres.is_err());
+
+        // Valid UInt32ArrayType still decodes all elements and advances cursor.
+        let vbuf: &[u8] = &[1, 0, 0, 0, 2, 0, 0, 0, 0xff];
+        let mut vcursor = Cursor::new(vbuf);
+        let vres = BinXmlValue::deserialize_value_type(
+            &BinXmlValueType::UInt32ArrayType,
+            &mut vcursor,
+            None,
+            Some(8),
+            encoding_rs::WINDOWS_1252,
+        )
+        .unwrap();
+        assert_eq!(vres, BinXmlValue::UInt32ArrayType(vec![1, 2]));
+        assert_eq!(vcursor.position(), 8);
     }
 
     #[test]

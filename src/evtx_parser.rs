@@ -221,7 +221,9 @@ impl ParserSettings {
         self
     }
 
-    /// Recover records from empty chunks and the slack of in-use chunks.
+    /// Recover records from empty chunks, chunk slack and chunks with reset boundaries.
+    /// A fully cleared fixed chunk header can also be recovered when checksum
+    /// validation is disabled and the chunk body contains plausible records.
     ///
     /// For a complete recovery flag, treat both `RecordAllocation::EmptyPage`
     /// and `RecordAllocation::Slack` as recovered. Slack can contain stale
@@ -342,6 +344,7 @@ impl<T: ReadSeek> EvtxParser<T> {
         data: &mut T,
         chunk_number: u64,
         validate_checksum: bool,
+        recover: bool,
     ) -> Result<Option<EvtxChunkData>> {
         let mut chunk_data = Vec::with_capacity(EVTX_CHUNK_SIZE);
         // Keep the seek in u64 even on 32-bit Windows, where the last chunk may
@@ -391,7 +394,7 @@ impl<T: ReadSeek> EvtxParser<T> {
             );
         }
 
-        EvtxChunkData::new(chunk_data, validate_checksum)
+        EvtxChunkData::new_with_recovery(chunk_data, validate_checksum, recover)
             .map(Some)
             .map_err(|e| EvtxError::FailedToParseChunk {
                 chunk_id: chunk_number,
@@ -411,6 +414,7 @@ impl<T: ReadSeek> EvtxParser<T> {
                 &mut self.data,
                 chunk_number,
                 self.config.validate_checksums,
+                self.config.should_parse_empty_chunks(),
             ) {
                 Err(err) => {
                     // Past the last whole chunk is a chunk that the end of the file cuts off,
@@ -478,9 +482,12 @@ impl<T: ReadSeek> EvtxParser<T> {
             if idx > ((usize::MAX - EVTX_FILE_HEADER_SIZE) / EVTX_CHUNK_SIZE) as u64 {
                 break;
             }
-            if let Ok(Some(chunk)) =
-                Self::allocate_chunk(&mut self.data, idx, self.config.should_validate_checksums())
-            {
+            if let Ok(Some(chunk)) = Self::allocate_chunk(
+                &mut self.data,
+                idx,
+                self.config.should_validate_checksums(),
+                false,
+            ) {
                 history.remember(&chunk);
             }
         }
@@ -505,21 +512,25 @@ impl<T: ReadSeek> EvtxParser<T> {
             let mut chunk_of_chunks = Vec::with_capacity(num_threads);
 
             for _ in 0..num_threads {
-                if let Some(chunk) = chunks.next() {
+                if let Some((chunk, chunk_id)) = chunks.next_numbered() {
                     // Compare raw bytes in file order before dispatching to
                     // workers. The result must be independent of batch size.
                     let mut slack = std::collections::VecDeque::new();
-                    if chunk_settings.should_parse_empty_chunks()
-                        && let Ok(data) = &chunk
-                    {
-                        slack = data.header.slack_candidates(&data.data);
-                        if chunks.current_chunk_number == 1 && !slack.is_empty() {
-                            chunks.parser.seed_slack_history(&mut history);
+                    if chunk_settings.should_parse_empty_chunks() {
+                        let data = chunk.as_ref().ok();
+                        let repeated_reset = history.is_repeated_reset(data);
+                        if let Some(data) = data {
+                            if !repeated_reset {
+                                slack = data.header.slack_candidates(&data.data);
+                                if chunk_id == 0 && !slack.is_empty() {
+                                    chunks.parser.seed_slack_history(&mut history);
+                                }
+                                slack.retain(|&start| !history.contains(&data.data, start));
+                            }
+                            history.remember(data);
                         }
-                        slack.retain(|&start| !history.contains(&data.data, start));
-                        history.remember(data);
                     }
-                    chunk_of_chunks.push((chunk, slack));
+                    chunk_of_chunks.push((chunk_id, chunk, slack));
                 };
             }
 
@@ -535,15 +546,14 @@ impl<T: ReadSeek> EvtxParser<T> {
 
                 // Serialize the records in each chunk.
                 let iterators: Vec<Vec<Result<U>>> = chunk_iter
-                    .enumerate()
-                    .map(|(i, (chunk_res, slack))| match chunk_res {
+                    .map(|(chunk_id, chunk_res, slack)| match chunk_res {
                         Err(err) => vec![Err(err)],
                         Ok(mut chunk) => {
                             let chunk_records_res = chunk.parse(chunk_settings.clone());
 
                             match chunk_records_res {
                                 Err(err) => vec![Err(EvtxError::FailedToParseChunk {
-                                    chunk_id: i as u64,
+                                    chunk_id,
                                     source: Box::new(err),
                                 })],
                                 Ok(mut chunk_records) => chunk_records
@@ -591,17 +601,18 @@ pub struct IterChunks<'c, T: ReadSeek> {
     current_chunk_number: u64,
 }
 
+impl<T: ReadSeek> IterChunks<'_, T> {
+    fn next_numbered(&mut self) -> Option<(Result<EvtxChunkData>, u64)> {
+        let (chunk, number) = self.parser.find_next_chunk(self.current_chunk_number)?;
+        self.current_chunk_number = number.checked_add(1)?;
+        Some((chunk, number))
+    }
+}
+
 impl<T: ReadSeek> Iterator for IterChunks<'_, T> {
     type Item = Result<EvtxChunkData>;
-    fn next(&mut self) -> Option<<Self as Iterator>::Item> {
-        match self.parser.find_next_chunk(self.current_chunk_number) {
-            None => None,
-            Some((chunk, chunk_number)) => {
-                self.current_chunk_number = chunk_number.checked_add(1)?;
-
-                Some(chunk)
-            }
-        }
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_numbered().map(|(chunk, _)| chunk)
     }
 }
 
@@ -864,7 +875,7 @@ mod tests {
     #[test]
     fn a_chunk_beyond_four_gib_does_not_wrap_to_the_first_chunk() {
         let mut reader = Cursor::new(include_bytes!("../samples/security.evtx").as_slice());
-        let result = EvtxParser::allocate_chunk(&mut reader, 65536, false);
+        let result = EvtxParser::allocate_chunk(&mut reader, 65536, false, false);
         assert!(matches!(
             result,
             Err(EvtxError::FailedToParseChunk {

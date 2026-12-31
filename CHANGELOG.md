@@ -4,6 +4,7 @@
 
 **Bug fixes:**
 
+- Recover complete EVTX records from chunks with reset boundaries or a cleared fixed header, including a final chunk cut short in unused padding. Report chunk errors using the physical chunk number across worker batches. (#112) (@HeyAvijitRoy)
 - Bound BinXML template expansion, output size in tokens, and the number of tokens visited per record, including optional substitutions that emit nothing. (#113) (@h4sec)
 
 ## [0.11.0 - 2026-12-29]

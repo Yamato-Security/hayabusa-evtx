@@ -581,6 +581,8 @@ fn recover_records_after_fixed_chunk_header_is_cleared() {
     chunk[..128].fill(0);
     fix_header_checksum(chunk);
     check_reset_header_recovery(data.clone(), false);
+    // Only the last byte of unused padding is missing.
+    check_reset_header_recovery(data[..CHUNK_START + CHUNK_SIZE - 1].to_vec(), false);
 
     // A caller requesting checksum validation must not get carved records
     // from a chunk whose original checksum cannot be validated.
@@ -606,7 +608,8 @@ fn check_reset_header_recovery(data: Vec<u8>, validate_checksums: bool) {
     assert_eq!(expected.len(), 91);
 
     for recover in [false, true] {
-        let mut parser = EvtxParser::from_buffer(data[..CHUNK_START + CHUNK_SIZE].to_vec())
+        let end = data.len().min(CHUNK_START + CHUNK_SIZE);
+        let mut parser = EvtxParser::from_buffer(data[..end].to_vec())
             .unwrap()
             .with_configuration(
                 ParserSettings::default()
@@ -658,8 +661,8 @@ fn adjacent_reset_chunks_with_identical_tables_and_records_are_recovered_once() 
     data[end..end + 128].fill(0);
     fix_header_checksum(&mut data[end..]);
 
-    for threads in [1, 4] {
-        let mut parser = EvtxParser::from_buffer(data.clone())
+    for (threads, trim) in [(1, 0), (4, 0), (1, 1), (4, 1)] {
+        let mut parser = EvtxParser::from_buffer(data[..data.len() - trim].to_vec())
             .unwrap()
             .with_configuration(
                 ParserSettings::default()
@@ -698,21 +701,37 @@ fn cleared_header_without_a_readable_event_still_reports_invalid_magic() {
     frame[36..40].copy_from_slice(&40u32.to_le_bytes());
     fix_header_checksum(&mut data[CHUNK_START..]);
 
-    let mut parser = EvtxParser::from_buffer(data)
-        .unwrap()
-        .with_configuration(ParserSettings::default().parse_empty_chunks(true));
-    let mut records = parser.records_json_value();
+    // Leave one all-zero chunk between the intact chunk and the damaged one.
+    // Batch indices and physical chunk numbers then differ even with four workers.
+    let mut image = sample()[..end].to_vec();
+    image.resize(end + CHUNK_SIZE, 0);
+    image.extend_from_slice(&data[CHUNK_START..]);
     use evtx::err::{ChunkError, DeserializationError, EvtxError};
-
-    assert!(matches!(
-        records.next(),
-        Some(Err(EvtxError::FailedToParseChunk { chunk_id: 0, source }))
-            if matches!(
-                *source,
-                ChunkError::FailedToParseChunkHeader(
-                    DeserializationError::InvalidEvtxChunkMagic { magic: [0, 0, 0, 0, 0, 0, 0, 0] }
+    for threads in [1, 4] {
+        let mut parser = EvtxParser::from_buffer(image.clone())
+            .unwrap()
+            .with_configuration(
+                ParserSettings::default()
+                    .num_threads(threads)
+                    .parse_empty_chunks(true),
+            );
+        let mut records = parser.records_json_value();
+        for expected_id in 1..=91 {
+            assert_eq!(
+                records.next().unwrap().unwrap().event_record_id,
+                expected_id
+            );
+        }
+        assert!(matches!(
+            records.next(),
+            Some(Err(EvtxError::FailedToParseChunk { chunk_id: 2, source }))
+                if matches!(
+                    *source,
+                    ChunkError::FailedToParseChunkHeader(
+                        DeserializationError::InvalidEvtxChunkMagic { magic: [0, 0, 0, 0, 0, 0, 0, 0] }
+                    )
                 )
-            )
-    ));
-    assert!(records.next().is_none());
+        ));
+        assert!(records.next().is_none());
+    }
 }

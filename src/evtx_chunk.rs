@@ -131,7 +131,7 @@ impl SlackHistory {
             self.previous_reset.clear();
             return false;
         };
-        if self.previous_reset == bytes {
+        if self.previous_reset.starts_with(bytes) {
             return true;
         }
         self.previous_reset.clear();
@@ -206,7 +206,7 @@ impl EvtxChunkData {
     ) -> EvtxChunkResult<Self> {
         if recover
             && !validate_checksum
-            && data.len() == EVTX_CHUNK_SIZE
+            && data.len() >= EVTX_CHUNK_HEADER_SIZE
             && data[..124].iter().all(|&byte| byte == 0)
         {
             // Restore magic only in a temporary header, never in the evidence bytes.
@@ -222,7 +222,7 @@ impl EvtxChunkData {
     }
 
     fn reset_recovery_bytes(&self) -> Option<&[u8]> {
-        (self.data.len() == EVTX_CHUNK_SIZE
+        (self.data.len() >= EVTX_CHUNK_HEADER_SIZE
             && !self.header.empty_page()
             && self.header.has_reset_record_area())
         .then(|| &self.data[EVTX_CHUNK_TABLES_OFFSET..])

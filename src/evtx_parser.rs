@@ -512,7 +512,7 @@ impl<T: ReadSeek> EvtxParser<T> {
             let mut chunk_of_chunks = Vec::with_capacity(num_threads);
 
             for _ in 0..num_threads {
-                if let Some(chunk) = chunks.next() {
+                if let Some((chunk, chunk_id)) = chunks.next_numbered() {
                     // Compare raw bytes in file order before dispatching to
                     // workers. The result must be independent of batch size.
                     let mut slack = std::collections::VecDeque::new();
@@ -522,7 +522,7 @@ impl<T: ReadSeek> EvtxParser<T> {
                         if let Some(data) = data {
                             if !repeated_reset {
                                 slack = data.header.slack_candidates(&data.data);
-                                if chunks.current_chunk_number == 1 && !slack.is_empty() {
+                                if chunk_id == 0 && !slack.is_empty() {
                                     chunks.parser.seed_slack_history(&mut history);
                                 }
                                 slack.retain(|&start| !history.contains(&data.data, start));
@@ -530,7 +530,7 @@ impl<T: ReadSeek> EvtxParser<T> {
                             history.remember(data);
                         }
                     }
-                    chunk_of_chunks.push((chunk, slack));
+                    chunk_of_chunks.push((chunk_id, chunk, slack));
                 };
             }
 
@@ -546,15 +546,14 @@ impl<T: ReadSeek> EvtxParser<T> {
 
                 // Serialize the records in each chunk.
                 let iterators: Vec<Vec<Result<U>>> = chunk_iter
-                    .enumerate()
-                    .map(|(i, (chunk_res, slack))| match chunk_res {
+                    .map(|(chunk_id, chunk_res, slack)| match chunk_res {
                         Err(err) => vec![Err(err)],
                         Ok(mut chunk) => {
                             let chunk_records_res = chunk.parse(chunk_settings.clone());
 
                             match chunk_records_res {
                                 Err(err) => vec![Err(EvtxError::FailedToParseChunk {
-                                    chunk_id: i as u64,
+                                    chunk_id,
                                     source: Box::new(err),
                                 })],
                                 Ok(mut chunk_records) => chunk_records
@@ -602,17 +601,18 @@ pub struct IterChunks<'c, T: ReadSeek> {
     current_chunk_number: u64,
 }
 
+impl<T: ReadSeek> IterChunks<'_, T> {
+    fn next_numbered(&mut self) -> Option<(Result<EvtxChunkData>, u64)> {
+        let (chunk, number) = self.parser.find_next_chunk(self.current_chunk_number)?;
+        self.current_chunk_number = number.checked_add(1)?;
+        Some((chunk, number))
+    }
+}
+
 impl<T: ReadSeek> Iterator for IterChunks<'_, T> {
     type Item = Result<EvtxChunkData>;
-    fn next(&mut self) -> Option<<Self as Iterator>::Item> {
-        match self.parser.find_next_chunk(self.current_chunk_number) {
-            None => None,
-            Some((chunk, chunk_number)) => {
-                self.current_chunk_number = chunk_number.checked_add(1)?;
-
-                Some(chunk)
-            }
-        }
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_numbered().map(|(chunk, _)| chunk)
     }
 }
 

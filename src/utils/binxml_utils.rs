@@ -163,7 +163,7 @@ mod tests {
 
     #[test]
     fn read_utf16_by_size_rejects_single_byte_length() {
-        let data = [b'A'];
+        let data = *b"A";
         let mut cursor = Cursor::new(&data[..]);
         let err =
             read_utf16_by_size(&mut cursor, 1).expect_err("single-byte UTF-16 length must fail");

@@ -50,16 +50,24 @@ pub fn read_len_prefixed_utf16_string<T: ReadSeek>(
 /// Reads a utf16 string from the given stream.
 /// size is the actual byte representation of the string (not the number of characters).
 pub fn read_utf16_by_size<T: ReadSeek>(stream: &mut T, size: u64) -> io::Result<Option<String>> {
-    match size {
-        0 => Ok(None),
-        _ => read_utf16_string(stream, Some(size as usize / 2)).map(|mut s| {
-            // Strip nul terminator if needed
-            if let Some('\0') = s.chars().last() {
-                s.pop();
-            }
-            Some(s)
-        }),
+    if size == 0 {
+        return Ok(None);
     }
+    if !size.is_multiple_of(2) {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("UTF-16 byte length {size} is not a multiple of 2"),
+        ));
+    }
+    let chars = usize::try_from(size / 2)
+        .map_err(|_| Error::new(ErrorKind::InvalidData, "UTF-16 length exceeds usize"))?;
+    read_utf16_string(stream, Some(chars)).map(|mut s| {
+        // Strip nul terminator if needed
+        if let Some('\0') = s.chars().last() {
+            s.pop();
+        }
+        Some(s)
+    })
 }
 
 /// Reads an ansi encoded string from the given stream using `ansi_codec`.
@@ -142,5 +150,24 @@ mod tests {
             .expect("windows-1255 must accept 0xCA")
             .expect("non-empty input");
         assert_eq!(decoded, "\u{05BA}");
+    }
+
+    #[test]
+    fn read_utf16_by_size_rejects_odd_byte_length() {
+        let data = [b'A', 0, b'B'];
+        let mut cursor = Cursor::new(&data[..]);
+        let err = read_utf16_by_size(&mut cursor, 3).expect_err("odd UTF-16 byte length must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert_eq!(cursor.position(), 0);
+    }
+
+    #[test]
+    fn read_utf16_by_size_rejects_single_byte_length() {
+        let data = *b"A";
+        let mut cursor = Cursor::new(&data[..]);
+        let err =
+            read_utf16_by_size(&mut cursor, 1).expect_err("single-byte UTF-16 length must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert_eq!(cursor.position(), 0);
     }
 }

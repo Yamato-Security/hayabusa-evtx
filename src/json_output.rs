@@ -197,6 +197,14 @@ impl JsonOutput {
         Ok(())
     }
 
+    fn is_non_empty_value(value: &Value) -> bool {
+        match value {
+            Value::Null => false,
+            Value::Object(map) => !map.is_empty(),
+            _ => true,
+        }
+    }
+
     fn insert_node_with_attributes(
         &mut self,
         element: &XmlElement,
@@ -245,9 +253,11 @@ impl JsonOutput {
                 }
                 })?;
                 // We do a linear probe in case XML contains duplicate keys
-                if let Some(old_attribute) = value.insert(format!("{name}_attributes"), Value::Null)
-                    && let Some(old_value) = value.insert(name.to_string(), Value::Null)
-                {
+                let old_attribute = value.insert(format!("{name}_attributes"), Value::Null);
+                let old_value = value.insert(name.to_string(), Value::Null);
+                let has_old_attr = old_attribute.as_ref().is_some_and(Self::is_non_empty_value);
+                let has_old_value = old_value.as_ref().is_some_and(Self::is_non_empty_value);
+                if has_old_attr || has_old_value {
                     let mut free_slot = 1;
                     // If it is a concrete value, we look for another slot.
                     while value.get(&format!("{name}_{free_slot}")).is_some()
@@ -255,20 +265,15 @@ impl JsonOutput {
                             .get(&format!("{name}_{free_slot}_attributes"))
                             .is_some()
                     {
-                        // Value is an empty object - we can override it's value.
                         free_slot += 1
                     }
-                    if let Some(old_value_object) = old_value.as_object()
-                        && !old_value_object.is_empty()
-                    {
+                    if let Some(old_value) = old_value.filter(Self::is_non_empty_value) {
                         value.insert(format!("{name}_{free_slot}"), old_value);
-                    };
-                    if let Some(old_attribute_object) = old_attribute.as_object()
-                        && !old_attribute_object.is_empty()
-                    {
+                    }
+                    if let Some(old_attribute) = old_attribute.filter(Self::is_non_empty_value) {
                         value.insert(format!("{name}_{free_slot}_attributes"), old_attribute);
-                    };
-                };
+                    }
+                }
 
                 value.insert(format!("{name}_attributes"), Value::Object(attributes));
 
@@ -288,13 +293,11 @@ impl JsonOutput {
                 })?;
                 // We do a linear probe in case XML contains duplicate keys
                 if let Some(old_value) = container.insert(name.to_string(), Value::Null)
-                    && let Some(map) = old_value.as_object()
-                    && !map.is_empty()
+                    && Self::is_non_empty_value(&old_value)
                 {
                     let mut free_slot = 1;
                     // If it is a concrete value, we look for another slot.
                     while container.get(&format!("{name}_{free_slot}")).is_some() {
-                        // Value is an empty object - we can override it's value.
                         free_slot += 1
                     }
                     container.insert(format!("{name}_{free_slot}"), old_value);
@@ -701,5 +704,82 @@ mod tests {
             .separate_json_attributes(true);
 
         assert_eq!(xml_to_json(s1, &settings), expected);
+    }
+
+    #[test]
+    fn test_duplicate_attributed_nodes_preserve_scalar_values_separate() {
+        let xml = r#"
+<Root>
+    <Item id="1">first</Item>
+    <Item id="2">second</Item>
+    <Item id="3">third</Item>
+</Root>
+"#
+        .trim();
+        let settings = ParserSettings::new()
+            .num_threads(1)
+            .separate_json_attributes(true);
+        let parsed: serde_json::Value = serde_json::from_str(&xml_to_json(xml, &settings)).unwrap();
+        let root = &parsed["Root"];
+        assert_eq!(root["Item_1"], "first");
+        assert_eq!(root["Item_1_attributes"]["id"], "1");
+        assert_eq!(root["Item_2"], "second");
+        assert_eq!(root["Item_2_attributes"]["id"], "2");
+        assert_eq!(root["Item"], "third");
+        assert_eq!(root["Item_attributes"]["id"], "3");
+    }
+
+    #[test]
+    fn test_unattributed_then_attributed_preserves_both_values() {
+        let xml = r#"
+<Root>
+    <Item>first</Item>
+    <Item id="2">second</Item>
+</Root>
+"#
+        .trim();
+
+        let sep: serde_json::Value = serde_json::from_str(&xml_to_json(
+            xml,
+            &ParserSettings::new()
+                .num_threads(1)
+                .separate_json_attributes(true),
+        ))
+        .unwrap();
+        assert_eq!(sep["Root"]["Item_1"], "first");
+        assert!(sep["Root"].get("Item_1_attributes").is_none());
+        assert_eq!(sep["Root"]["Item"], "second");
+        assert_eq!(sep["Root"]["Item_attributes"]["id"], "2");
+
+        let combined: serde_json::Value = serde_json::from_str(&xml_to_json(
+            xml,
+            &ParserSettings::new()
+                .num_threads(1)
+                .separate_json_attributes(false),
+        ))
+        .unwrap();
+        assert_eq!(combined["Root"]["Item_1"], "first");
+        assert_eq!(combined["Root"]["Item"]["#attributes"]["id"], "2");
+        assert_eq!(combined["Root"]["Item"]["#text"], "second");
+    }
+
+    #[test]
+    fn test_empty_attributed_then_attributed_preserves_attributes_separate() {
+        let xml = r#"
+<Root>
+    <Item id="1"></Item>
+    <Item id="2">second</Item>
+</Root>
+"#
+        .trim();
+        let settings = ParserSettings::new()
+            .num_threads(1)
+            .separate_json_attributes(true);
+        let parsed: serde_json::Value = serde_json::from_str(&xml_to_json(xml, &settings)).unwrap();
+        let root = &parsed["Root"];
+        assert!(root.get("Item_1").is_none());
+        assert_eq!(root["Item_1_attributes"]["id"], "1");
+        assert_eq!(root["Item"], "second");
+        assert_eq!(root["Item_attributes"]["id"], "2");
     }
 }

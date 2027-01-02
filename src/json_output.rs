@@ -142,6 +142,7 @@ impl JsonOutput {
         name: &str,
     ) -> SerializationResult<()> {
         trace!("insert_node_without_attributes");
+        let separate_json_attributes = self.separate_json_attributes;
         self.stack.push(name.to_owned());
 
         let container = self.get_current_parent().as_object_mut().ok_or_else(|| {
@@ -186,12 +187,23 @@ impl JsonOutput {
             let mut free_slot = 1;
 
             // If it is a concrete value, we look for another slot.
-            while container.get(&format!("{name}_{free_slot}")).is_some() {
+            while container.get(&format!("{name}_{free_slot}")).is_some()
+                || (separate_json_attributes
+                    && container
+                        .get(&format!("{name}_{free_slot}_attributes"))
+                        .is_some())
+            {
                 // Value is an empty object - we can override it's value.
                 free_slot += 1
             }
 
             container.insert(format!("{name}_{free_slot}"), old_value);
+            if separate_json_attributes
+                && let Some(old_attr) = container.remove(&format!("{name}_attributes"))
+                && Self::is_non_empty_value(&old_attr)
+            {
+                container.insert(format!("{name}_{free_slot}_attributes"), old_attr);
+            }
         };
 
         Ok(())
@@ -781,5 +793,43 @@ mod tests {
         assert_eq!(root["Item_1_attributes"]["id"], "1");
         assert_eq!(root["Item"], "second");
         assert_eq!(root["Item_attributes"]["id"], "2");
+    }
+
+    #[test]
+    fn test_attributed_then_unattributed_moves_attributes_with_value_separate() {
+        let xml = r#"
+<Root>
+    <Item id="1">first</Item>
+    <Item>second</Item>
+</Root>
+"#
+        .trim();
+        let settings = ParserSettings::new()
+            .num_threads(1)
+            .separate_json_attributes(true);
+        let parsed: serde_json::Value = serde_json::from_str(&xml_to_json(xml, &settings)).unwrap();
+        let root = &parsed["Root"];
+        assert_eq!(root["Item_1"], "first");
+        assert_eq!(root["Item_1_attributes"]["id"], "1");
+        assert_eq!(root["Item"], "second");
+        assert!(root.get("Item_attributes").is_none());
+
+        // Also cover mixed 3-sibling sequence so free_slot skips occupied attribute keys.
+        let xml3 = r#"
+<Root>
+    <Item id="1">first</Item>
+    <Item id="2">second</Item>
+    <Item>third</Item>
+</Root>
+"#
+        .trim();
+        let p3: serde_json::Value = serde_json::from_str(&xml_to_json(xml3, &settings)).unwrap();
+        let r3 = &p3["Root"];
+        assert_eq!(r3["Item_1"], "first");
+        assert_eq!(r3["Item_1_attributes"]["id"], "1");
+        assert_eq!(r3["Item_2"], "second");
+        assert_eq!(r3["Item_2_attributes"]["id"], "2");
+        assert_eq!(r3["Item"], "third");
+        assert!(r3.get("Item_attributes").is_none());
     }
 }
